@@ -23,10 +23,16 @@ namespace dml_ep {
 
 class DMLDataTransfer;
 
-class ExecutionProviderPlugin 
+// Runs the Tier-0 shape-resolution + partition-claiming phases of GetCapabilityImpl.
+// Defined file-locally in dml_ep.cc; needs access to the plugin's private kernel-support
+// helpers and the m_tier0*/m_resolvedShapes/m_dynamicShapePrepChains members.
+class TierZeroPartitioner;
+
+class ExecutionProviderPlugin
     : public OrtEp
     , public ApiPtrs
 {
+    friend class TierZeroPartitioner;
 public:
     // Owned CPU-preferred shape-math chain feeding a dynamic partition's boundary
     // inputs (public so the file-scope CaptureShapePrepChain helper can build it).
@@ -49,7 +55,13 @@ public:
         bool enableHostAccessible = false,
         // Opt-in for runtime (deferred, dynamic-shape) graph fusion (ep.directml.enable_graph_capture).
         // Selects the ORT-style runtime fusion path over static fusion (see GetCapabilityImpl).
-        bool enableGraphCapture = false);
+        bool enableGraphCapture = false,
+        // EPContext generation: when ORT drives a compile-and-dump pass (ep.context_enable=1),
+        // emit an EPContext node embedding the serialized DML graph (WebNN no-recompile path).
+        bool enableEpContext = false,
+        // compile-only / virtual device (Track-2 AOT): device-less serialize-only generate.
+        // The EP is created with no D3D12/DML device; CompileImpl serializes the graph IR only.
+        bool compileOnly = false);
 
     ~ExecutionProviderPlugin();
 
@@ -187,6 +199,19 @@ private:
     uint32_t GetSupportedDeviceDataTypeMask() const;
     std::unordered_set<size_t> GetCpuPreferredNodes(const OrtGraph* graph, OrtEpGraphSupportInfo* graph_support_info, gsl::span<const OrtNode*> tentative_nodes);
 
+    // Tier-2 pattern fusion + per-op (Tier-1) single-node fallback for every node not
+    // already claimed by a Tier-0 partition. Runs ApplyFusions (excluding CPU-preferred
+    // and excludedNodeIds), then adds each remaining DML-supported node as a single node.
+    // excludedNodeIds is the set of Tier-0-claimed node ids (empty when no Tier-0
+    // partition was claimed).
+    void ApplyTier2FusionAndPerOpFallback(
+        const OrtGraph* graph,
+        OrtEpGraphSupportInfo* graph_support_info,
+        const std::vector<const OrtNode*>& nodesInTopologicalOrder,
+        const std::unordered_set<size_t>& cpuPreferredNodes,
+        const std::unordered_set<size_t>& excludedNodeIds,
+        uint32_t deviceDataTypeMask);
+
     bool IsCpuAllocator(const OrtMemoryInfo* memory_info);
     bool IsGpuAllocator(const OrtMemoryInfo* memory_info);
     bool IsCustomOpShader(const OrtNodeAdapter& adapter);
@@ -287,6 +312,8 @@ private:
     bool m_sessionInitialized = false;
     bool m_cpuSyncSpinningEnabled = false;
     bool m_memoryArenaDisabled = false;
+    bool m_epContextEnable = false;  // ep.context_enable: emit EPContext nodes in CompileImpl
+    bool m_compileOnly = false;      // ep.directml.compile_only: device-less serialize-only generate (AOT)
 
     int m_currentGraphAnnotationId = 0;
     std::unordered_set<int> m_graphCapturingDone;

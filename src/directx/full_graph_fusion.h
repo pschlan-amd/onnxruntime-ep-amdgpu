@@ -128,14 +128,21 @@ bool AllNodesHaveTranslators(
 // NOT be re-executed until its prior GPU submission completes — the ring's fence
 // gate enforces this (FullGraph_Compute).
 //
-// Temp ownership (correctness §T): the plugin's AllocatePooledResource frees
-// synchronously (resource returns to the bucket on ComPtr release, NOT gated on GPU
-// completion), unlike ORT's completion-gated AllocateTemporaryData. So the temporary
-// resource is allocated ONCE at build time and held here for the list's whole
-// lifetime; it is never returned to the pool while a replay may still read it.
+// Temp handling (correctness §T): the temporary resource is allocated PER-EXECUTION
+// from the bucketized pool in ExecuteReusableCommandList and re-bound (dirty-tested by
+// tempBindingAllocId), mirroring ORT's DmlGraphFusionHelper::ExecuteReusableCommandList.
+// DESCRIPTORS_VOLATILE (the >=5-node reuse gate) lets DML read the temp binding at
+// GPU-dispatch time, so a once-recorded list picks up each inference's freshly-bound
+// temp. The pooled allocation is QueueReference'd until the submission's fence drains,
+// so the bucket (which returns bucket-sized resources synchronously on ComPtr release)
+// cannot recycle it while the GPU is still reading it. Net resident temp = one buffer,
+// recycled across partitions and inferences, same as the non-reuse path.
 struct PluginReusableCommandList {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>   graphicsCommandList;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator>      commandAllocator;
+    // SHARED descriptor heap owned by the recorder's DescriptorPool (a persistent
+    // reserved range). Held as a ComPtr only to keep it alive; the list binds this same
+    // heap the recorder's per-op work binds, so replay causes no descriptor-heap switch.
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>        heap;
     Microsoft::WRL::ComPtr<IDMLBindingTable>            bindingTable;
 
@@ -143,14 +150,16 @@ struct PluginReusableCommandList {
     Microsoft::WRL::ComPtr<ID3D12Resource>              persistentResource;
     Microsoft::WRL::ComPtr<IUnknown>                    persistentAllocator;
 
-    // Per-list owned temporary resource (bound once at build; see §T above).
-    Microsoft::WRL::ComPtr<ID3D12Resource>              temporaryResource;
-    Microsoft::WRL::ComPtr<IUnknown>                    temporaryAllocator;
+    // Temp size captured at build (from the compiled op's binding properties); 0 = none.
+    // The buffer itself is allocated per-execution (see §T above), not owned here.
+    uint64_t                                            temporaryResourceSize = 0;
 
     // Pooled allocation IDs from the previous replay, per binding slot. A slot is
     // re-bound only when its ID changes (0 = unknown/non-pooled -> always rebind).
     std::vector<uint64_t>                               inputBindingAllocIds;
     std::vector<uint64_t>                               outputBindingAllocIds;
+    // Pooled alloc ID of the temp bound on the previous replay (same dirty-test).
+    uint64_t                                            tempBindingAllocId = 0;
 
     // Fence + value of this list's last submission: the gate for safe reuse.
     Microsoft::WRL::ComPtr<ID3D12Fence>                 fence;
@@ -315,12 +324,24 @@ public:
 
     // Compile a Tier-0 fused subgraph.  Returns an OrtNodeComputeInfo on
     // success, or nullptr if compilation fails (caller falls back to Tier-2/1).
+    //
+    // When out_serialized_graph != nullptr and compilation succeeds, it is filled
+    // with the SerializeDmlGraph() flatbuffer blob of the compiled DML graph, so a
+    // later session can reload it (DeserializeDmlGraph) for the EPContext path
+    // without re-translating from ONNX.
     static OrtNodeComputeInfo* Compile(
         const OrtApi&                                            ort_api,
         const OrtGraph*                                          fused_subgraph,
         const std::unordered_map<std::string, const OrtValue*>&  initializers,
         PluginDmlExecutionProviderImpl*                          provider,
-        const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes = {});
+        const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes = {},
+        std::string*                                            out_serialized_graph = nullptr,
+        // compile_only (AOT / compiler-process path): build + serialize the DML graph
+        // IR but SKIP the device-bound steps (CreateOperator / CompileGraph / init /
+        // upload). Requires out_serialized_graph. Returns a stub compute-info whose
+        // Compute errors — the blob is meant for a separate dispatch session. The
+        // produced blob is identical to the normal path (same SerializeDmlGraph bytes).
+        bool                                                    compile_only = false);
 
     // Runtime-fusion (deferred) counterpart of Compile. Instead of compiling DML
     // now, it SNAPSHOTS the dynamic partition into an owned DeferredSubgraph
@@ -340,6 +361,16 @@ public:
         const std::vector<DeferredNode>&                         shape_prep_nodes = {},
         const std::vector<std::string>&                          shape_prep_roots = {},
         const std::unordered_map<std::string, std::vector<int64_t>>& shape_prep_inits = {});
+
+    // EPContext reload (consume): rebuild a compute kernel directly from the serialized
+    // DML graph embedded in an EPContext node, without ONNX translation. The blob is
+    // self-contained (weights inline), so I/O metadata comes from the EPContext node.
+    // Returns nullptr on failure (caller returns ORT_EP_FAIL).
+    static OrtNodeComputeInfo* CompileEpContext(
+        const OrtApi&                    ort_api,
+        const std::string&               serialized_graph,
+        const OrtNode*                   fused_node,
+        PluginDmlExecutionProviderImpl*  provider);
 
     // Lightweight feasibility check — runs translation + CreateOperator +
     // CompileGraph against the main graph. Returns true if CompileGraph

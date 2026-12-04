@@ -2,14 +2,20 @@
 // SPDX-License-Identifier: MIT
 
 #include "dml_op_translators.h"
+#include "dml_common.h"
 #include "fusion_utils.h"
 #include "ort_node_adapter.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <numeric>
+#include <set>
 
 namespace dml_ep {
 
@@ -49,6 +55,9 @@ DML_TENSOR_DATA_TYPE OnnxDtypeToDml(ONNXTensorElementDataType onnx_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:  return DML_TENSOR_DATA_TYPE_UINT32;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:  return DML_TENSOR_DATA_TYPE_UINT64;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:   return DML_TENSOR_DATA_TYPE_UINT8;
+    // Packed sub-byte quantized types (WebNN int4/uint4 Quantize/DequantizeLinear).
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4:   return DML_TENSOR_DATA_TYPE_UINT4;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4:    return DML_TENSOR_DATA_TYPE_INT4;
     default: return DML_TENSOR_DATA_TYPE_UNKNOWN;
     }
 }
@@ -71,11 +80,17 @@ std::vector<uint32_t> ComputePackedStrides(const std::vector<uint32_t>& sizes) {
 }
 
 uint64_t ComputeAlignedTotalBytes(const std::vector<uint32_t>& sizes, DML_TENSOR_DATA_TYPE dtype) {
-    size_t elem_size = DmlDataTypeSize(dtype);
-    if (elem_size == 0) return 0;
     uint64_t elem_count = 1;
     for (uint32_t s : sizes) elem_count *= s;
-    uint64_t bytes = elem_count * elem_size;
+    uint64_t bytes;
+    if (dtype == DML_TENSOR_DATA_TYPE_UINT4 || dtype == DML_TENSOR_DATA_TYPE_INT4) {
+        // Sub-byte: two packed 4-bit values per byte (odd counts round up).
+        bytes = (elem_count + 1) / 2;
+    } else {
+        size_t elem_size = DmlDataTypeSize(dtype);
+        if (elem_size == 0) return 0;
+        bytes = elem_count * elem_size;
+    }
     bytes = std::max<uint64_t>(bytes, 4);
     bytes = (bytes + 3) & ~3ull;
     return bytes;
@@ -98,6 +113,27 @@ DmlTensorInfo MakeTensorInfoAtAxis(
     for (size_t i = 0; i < sizes.size() && placement + i < target_dim_count; ++i)
         placed[placement + i] = sizes[i];
     return MakeTensorInfo(placed, dtype);
+}
+
+// Reshape a compact per-tensor/per-axis quantization Scale/ZeroPoint tensor into the
+// broadcast form the legacy DML_OPERATOR_ELEMENT_WISE_(DE)QUANTIZE_LINEAR ops require:
+// Sizes equal to the quantized tensor's, with zero strides on the broadcast (size-1) dims.
+// The backing buffer is unchanged (total_bytes preserved); only the descriptor broadcasts.
+// Mirrors ORT's DmlOperator::BroadcastQuantizationParameters. `placed` is make_quant_param's
+// output ([1,1,1,1] per-tensor, or [1,C,1,1]-style per-axis) and must share rank with input_sizes.
+DmlTensorInfo BroadcastQuantParamToInput(
+    const DmlTensorInfo& placed,
+    const std::vector<uint32_t>& input_sizes) {
+    DmlTensorInfo bc;
+    bc.data_type = placed.data_type;
+    bc.sizes = input_sizes;
+    auto packed = ComputePackedStrides(placed.sizes);
+    bc.strides.resize(placed.sizes.size());
+    for (size_t d = 0; d < placed.sizes.size(); ++d)
+        bc.strides[d] = (placed.sizes[d] > 1) ? packed[d] : 0u;
+    bc.total_bytes = placed.total_bytes;
+    bc.original_rank = placed.original_rank;
+    return bc;
 }
 
 // See header for the rationale (DML has no keepdims; the ONNX output shape must not
@@ -394,6 +430,724 @@ static std::optional<TranslatedOp> TranslateUnaryActivation(
     return result;
 }
 
+// High-precision unary wrapper: for fp16 inputs, compute the op in fp32
+// (Cast fp16->fp32 -> Op -> Cast fp32->fp16) via a DML graph. DML's native fp16
+// transcendentals (e.g. Tan) can miss the WebNN ULP budget; doing the math in
+// fp32 and rounding once brings the result within tolerance. fp32/other inputs
+// use the plain single-op path.
+template <typename DescType, DML_OPERATOR_TYPE OpType>
+static std::optional<TranslatedOp> TranslateUnaryActivationHP(
+    const OrtApi& ort_api,
+    const NodeView& node,
+    const std::unordered_map<std::string, DmlTensorInfo>& value_shapes,
+    const std::unordered_map<std::string, const OrtValue*>& initializers) {
+    auto inputs = GetInputNames(ort_api, node);
+    auto outputs = GetOutputNames(ort_api, node);
+    if (inputs.empty() || outputs.empty()) return std::nullopt;
+    auto* in_info = LookupShape(value_shapes, inputs[0]);
+    if (!in_info) return std::nullopt;
+    if (in_info->data_type != DML_TENSOR_DATA_TYPE_FLOAT16)
+        return TranslateUnaryActivation<DescType, OpType>(ort_api, node, value_shapes, initializers);
+
+    DmlTensorInfo t16 = MakeTensorInfo(in_info->sizes, DML_TENSOR_DATA_TYPE_FLOAT16);
+    DmlTensorInfo t32 = MakeTensorInfo(in_info->sizes, DML_TENSOR_DATA_TYPE_FLOAT32);
+
+    // Primary: Cast fp16 -> fp32
+    auto cast_in = std::make_shared<DML_CAST_OPERATOR_DESC>();
+    TranslatedOp result;
+    result.input_tensors  = { t16 };
+    result.output_tensors = { t32 };
+    result.input_buffer_descs  = { t16.ToBufferDesc() };
+    result.input_tensor_descs.resize(1);
+    result.output_buffer_descs = { t32.ToBufferDesc() };
+    result.output_tensor_descs.resize(1);
+    result.desc_storage = cast_in;
+    result.op_desc = { DML_OPERATOR_CAST, cast_in.get() };
+    result.fixup = [cast_in](TranslatedOp& self) {
+        RebuildTensorDescPointers(self);
+        cast_in->InputTensor  = &self.input_tensor_descs[0];
+        cast_in->OutputTensor = &self.output_tensor_descs[0];
+    };
+    result.FixupPointers();
+
+    // Sub 0: Op in fp32
+    auto op_store = std::make_shared<DescType>();
+    SubNode op_node;
+    op_node.input_tensors  = { t32 };
+    op_node.output_tensors = { t32 };
+    op_node.input_buffer_descs  = { t32.ToBufferDesc() };
+    op_node.input_tensor_descs.resize(1);
+    op_node.output_buffer_descs = { t32.ToBufferDesc() };
+    op_node.output_tensor_descs.resize(1);
+    op_node.desc_storage = op_store;
+    op_node.op_desc = { OpType, op_store.get() };
+    op_node.input_from = { {-1, 0} };
+    op_node.fixup = [op_store](SubNode& self) {
+        RebuildSubNodePointers(self);
+        op_store->InputTensor  = &self.input_tensor_descs[0];
+        op_store->OutputTensor = &self.output_tensor_descs[0];
+    };
+    op_node.FixupPointers();
+
+    // Sub 1: Cast fp32 -> fp16
+    auto cast_out = std::make_shared<DML_CAST_OPERATOR_DESC>();
+    SubNode cast_node;
+    cast_node.input_tensors  = { t32 };
+    cast_node.output_tensors = { t16 };
+    cast_node.input_buffer_descs  = { t32.ToBufferDesc() };
+    cast_node.input_tensor_descs.resize(1);
+    cast_node.output_buffer_descs = { t16.ToBufferDesc() };
+    cast_node.output_tensor_descs.resize(1);
+    cast_node.desc_storage = cast_out;
+    cast_node.op_desc = { DML_OPERATOR_CAST, cast_out.get() };
+    cast_node.input_from = { {0, 0} };
+    cast_node.fixup = [cast_out](SubNode& self) {
+        RebuildSubNodePointers(self);
+        cast_out->InputTensor  = &self.input_tensor_descs[0];
+        cast_out->OutputTensor = &self.output_tensor_descs[0];
+    };
+    cast_node.FixupPointers();
+
+    result.sub_nodes = { std::move(op_node), std::move(cast_node) };
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Einsum → DML (GEMM / Multiply / Reduce / Identity / Multiply+Reduce)
+//
+// Ports ORT's DmlOperatorEinSum decomposition (equation parser + classifier +
+// product-tensor reprojection) into the ABI-safe Tier-0 translator path. The
+// equation is decomposed to an internal "product tensor" over the union of all
+// unique labels; each input/output is reprojected onto that tensor via strides
+// (missing axis -> stride 0 broadcast; repeated label -> summed strides for the
+// diagonal case), then a single DML op (or a 2-node mul+reduce subgraph) computes
+// the result. Any equation DML does not recognize returns std::nullopt, matching
+// QueryEinSum so the node cleanly falls back to per-op execution.
+// ORT ref: DmlOperatorEinSum.cpp, OperatorHelper.cc (EinSumHelper).
+// ---------------------------------------------------------------------------
+
+enum class EinsumOpType {  // order mirrors OperatorHelper.h EinSumHelper::RecognizedOperatorType
+    None,
+    Transpose,          // 1 input: rearrangement or diagonal slice, no reduction
+    ReduceSum,          // 1 input: sum reduction
+    Multiply,           // 2 inputs: elementwise multiply, no reduction
+    MatMul,             // 2 inputs: elementwise multiply + reduction on 1 axis
+    MultiplyReduceSum,  // 2 inputs: elementwise multiply + reduction on multiple axes
+};
+
+struct EinsumComponent {
+    uint32_t label_begin = 0;
+    uint32_t label_end = 0;
+    uint32_t DimensionCount() const { return label_end - label_begin; }
+};
+
+struct EinsumEquation {
+    std::vector<uint32_t>       label_indices;   // all labels as rebased indices ("ij,ai" -> 0,1,2,0)
+    std::vector<EinsumComponent> components;      // inputs then output (last)
+    size_t                      unique_label_count = 0;
+    bool                        valid = false;    // false on parse error / ellipsis / malformed
+
+    std::vector<uint32_t> ComponentLabels(const EinsumComponent& c) const {
+        return std::vector<uint32_t>(label_indices.begin() + c.label_begin,
+                                     label_indices.begin() + c.label_end);
+    }
+};
+
+static uint32_t EinsumBitMaskFromIndices(const std::vector<uint32_t>& indices) {
+    uint32_t mask = 0;
+    for (uint32_t i : indices) {
+        if (i < 32) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
+
+// Port of EinSumHelper::ParseEquationComponents (OperatorHelper.cc). Parses
+// "ij,jk->ik" into components {ij, jk, ik} with letters rebased to indices. The
+// last component is the output (synthesized in alphabetical order if no "->").
+static EinsumEquation ParseEinsumEquation(const std::string& equation) {
+    EinsumEquation eq;
+    std::map<char, uint32_t> label_map;
+    std::set<char> repeated_labels;
+    uint32_t current_label_index = 0;
+    EinsumComponent current{};
+    bool found_output = false;
+
+    for (size_t pos = 0; pos <= equation.size(); ++pos) {
+        char ch = (pos < equation.size()) ? equation[pos] : '\0';
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            auto [it, inserted] = label_map.insert({ch, current_label_index});
+            if (inserted) {
+                if (found_output) {
+                    return eq;  // output label not seen in any input -> invalid
+                }
+                ++current_label_index;
+            } else if (!found_output) {
+                repeated_labels.insert(ch);
+            }
+            eq.label_indices.push_back(it->second);
+        } else if (ch == ' ') {
+            // ignore
+        } else {
+            current.label_end = static_cast<uint32_t>(eq.label_indices.size());
+            eq.components.push_back(current);
+            current.label_begin = current.label_end;
+            switch (ch) {
+            case ',':
+                break;
+            case '-':
+                ++pos;  // consume '>'
+                if (pos >= equation.size() || equation[pos] != '>') {
+                    return eq;  // malformed
+                }
+                if (found_output) {
+                    return eq;  // multiple '->'
+                }
+                found_output = true;
+                break;
+            case '.':
+                // Ellipsis unsupported — leave invalid so caller returns nullopt (CPU fallback).
+                eq.components.clear();
+                return eq;
+            case '\0':
+                goto done;
+            default:
+                return eq;  // unsupported character
+            }
+        }
+    }
+done:
+    if (!found_output) {
+        // Implicit output: all non-repeated labels in ASCII order (numpy convention).
+        for (auto& kv : label_map) {
+            if (repeated_labels.count(kv.first) == 0) {
+                eq.label_indices.push_back(kv.second);
+            }
+        }
+        current.label_end = static_cast<uint32_t>(eq.label_indices.size());
+        eq.components.push_back(current);
+    }
+    eq.unique_label_count = label_map.size();
+    eq.valid = !eq.components.empty();
+    return eq;
+}
+
+// Port of EinSumHelper::DetermineRecognizedOperatorType (OperatorHelper.cc).
+static EinsumOpType DetermineEinsumOpType(const EinsumEquation& eq) {
+    if (!eq.valid || eq.components.empty()) {
+        return EinsumOpType::None;
+    }
+
+    constexpr size_t kMaxComponents = 3;  // 2 inputs + 1 output
+    if (eq.components.size() > kMaxComponents) {
+        return EinsumOpType::None;
+    }
+
+    if (eq.components.size() == 2) {  // 1 input, 1 output
+        auto output_labels = eq.ComponentLabels(eq.components.back());
+        if (output_labels.size() <= eq.unique_label_count) {
+            return EinsumOpType::ReduceSum;   // "ij->i", "iji->", ...
+        }
+        return EinsumOpType::Transpose;       // "ij->ji", "ii->i" (diagonal), identity
+    }
+    if (eq.components.size() == 3) {  // 2 inputs, 1 output
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        auto in1 = eq.ComponentLabels(eq.components[1]);
+        auto out = eq.ComponentLabels(eq.components[2]);
+        if (out.size() == eq.unique_label_count) {
+            return EinsumOpType::Multiply;    // no reduction
+        }
+        if (out.size() + 1 == eq.unique_label_count
+            && out.size() <= 4
+            && EinsumBitMaskFromIndices(in0) != EinsumBitMaskFromIndices(in1)) {
+            return EinsumOpType::MatMul;      // exactly 1 reduced axis, distinct input axes
+        }
+        return EinsumOpType::MultiplyReduceSum;
+    }
+    return EinsumOpType::None;
+}
+
+// Size of each unique label, gathered from the input components' shapes.
+// value_shapes stores sizes 4D-padded (MakeTensorInfo -> PadToMinDims) with the true
+// ONNX rank in original_rank. Einsum correlates sizes with equation labels, so it must
+// use the UN-padded sizes (the trailing original_rank dims). original_rank==0 means
+// unknown -> treat sizes as-is.
+static std::vector<uint32_t> EinsumOriginalSizes(const DmlTensorInfo& info) {
+    size_t orig = info.original_rank;
+    if (orig == 0 || orig >= info.sizes.size()) {
+        return info.sizes;
+    }
+    return std::vector<uint32_t>(info.sizes.end() - orig, info.sizes.end());
+}
+
+// Returns false if any input label's size is inconsistent or a shape is missing.
+static bool ComputeEinsumProductDimensions(
+    const EinsumEquation& eq,
+    const std::vector<const DmlTensorInfo*>& input_infos,
+    std::vector<uint32_t>& product_dims) {
+    product_dims.assign(eq.unique_label_count, 0u);
+    std::vector<bool> seen(eq.unique_label_count, false);
+    for (size_t ci = 0; ci + 1 < eq.components.size(); ++ci) {
+        if (ci >= input_infos.size() || !input_infos[ci]) {
+            return false;
+        }
+        auto labels = eq.ComponentLabels(eq.components[ci]);
+        auto sizes = EinsumOriginalSizes(*input_infos[ci]);  // un-padded ONNX sizes
+        if (labels.size() != sizes.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < labels.size(); ++i) {
+            uint32_t lbl = labels[i];
+            if (lbl >= product_dims.size()) {
+                return false;
+            }
+            if (seen[lbl] && product_dims[lbl] != sizes[i]) {
+                return false;
+            }
+            product_dims[lbl] = sizes[i];
+            seen[lbl] = true;
+        }
+    }
+    for (bool s : seen) {
+        if (!s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Port of ReprojectTensorDescToProductTensor (DmlOperatorEinSum.cpp). Scatters the
+// input's packed strides into product-tensor axis slots by label. Missing axes get
+// stride 0 (broadcast); repeated labels sum strides (diagonal). When is_reduced,
+// missing axes get size 1 (for the output of a reduction); else they take the full
+// product size and broadcast via the 0 stride. Returns {sizes, strides} of rank
+// unique_label_count.
+static void ProjectToProductTensor(
+    const std::vector<uint32_t>& input_sizes,
+    const std::vector<uint32_t>& input_labels,
+    const std::vector<uint32_t>& product_dims,
+    bool is_reduced,
+    std::vector<uint32_t>& out_sizes,
+    std::vector<uint32_t>& out_strides) {
+    const size_t rank = product_dims.size();
+    auto packed = ComputePackedStrides(input_sizes);
+    out_strides.assign(rank, 0u);
+    out_sizes = is_reduced ? std::vector<uint32_t>(rank, 1u) : product_dims;
+    for (size_t i = 0; i < input_labels.size(); ++i) {
+        uint32_t axis = input_labels[i];
+        if (axis < rank) {
+            out_sizes[axis] = input_sizes[i];
+            out_strides[axis] += packed[i];  // += combines diagonal labels (iji->i)
+        }
+    }
+}
+
+// Gather product-tensor sizes/strides into an arbitrary target-axis order (the
+// GEMM {batch,channel,height,width}/{...,reduction} projections). An axis index
+// >= product rank is an "inserted" axis -> size 1, stride 0. Port of
+// ReprojectTensorDescToGivenAxes' PermuteDimensions step.
+static void GatherEinsumAxes(
+    const std::vector<uint32_t>& product_sizes,
+    const std::vector<uint32_t>& product_strides,
+    const std::vector<uint32_t>& target_axes,
+    std::vector<uint32_t>& out_sizes,
+    std::vector<uint32_t>& out_strides) {
+    out_sizes.resize(target_axes.size());
+    out_strides.resize(target_axes.size());
+    for (size_t i = 0; i < target_axes.size(); ++i) {
+        uint32_t a = target_axes[i];
+        if (a < product_sizes.size()) {
+            out_sizes[i] = product_sizes[a];
+            out_strides[i] = product_strides[a];
+        } else {
+            out_sizes[i] = 1u;
+            out_strides[i] = 0u;
+        }
+    }
+}
+
+// Build a DmlTensorInfo with explicit sizes+strides already at (or below) 4D,
+// padding both to 4D with leading 1-size / 0-stride entries.
+static DmlTensorInfo MakeEinsumTensor(
+    std::vector<uint32_t> sizes,
+    std::vector<uint32_t> strides,
+    DML_TENSOR_DATA_TYPE dtype,
+    uint64_t total_bytes) {
+    auto info = MakeTensorInfoWithStrides(sizes, strides, dtype, total_bytes);
+    // MakeTensorInfoWithStrides pads sizes to 4D but keeps `sizes` as given for
+    // strides shorter than padded; mirror BroadcastShapes/TranslateMatMul which set
+    // the padded sizes/strides back explicitly so ToBufferDesc sees matched lengths.
+    info.sizes = PadToMinDims(sizes);
+    if (strides.size() < info.sizes.size()) {
+        std::vector<uint32_t> padded(info.sizes.size() - strides.size(), 0u);
+        padded.insert(padded.end(), strides.begin(), strides.end());
+        info.strides = std::move(padded);
+    } else {
+        info.strides = std::move(strides);
+    }
+    return info;
+}
+
+static std::optional<TranslatedOp> TranslateEinsum(
+    const OrtApi& ort_api,
+    const NodeView& node,
+    const std::unordered_map<std::string, DmlTensorInfo>& value_shapes,
+    const std::unordered_map<std::string, const OrtValue*>&) {
+    auto inputs = GetInputNames(ort_api, node);
+    auto outputs = GetOutputNames(ort_api, node);
+    if (inputs.empty() || outputs.empty()) {
+        return std::nullopt;
+    }
+
+    OrtNodeAdapter adapter(node, ort_api);
+    std::string equation = adapter.GetAttributeString("equation", "");
+    if (equation.empty()) {
+        return std::nullopt;
+    }
+
+    EinsumEquation eq = ParseEinsumEquation(equation);
+    EinsumOpType type = DetermineEinsumOpType(eq);
+    if (type == EinsumOpType::None) {
+        return std::nullopt;  // lockstep with QueryEinSum
+    }
+
+    // Component count must match actual tensor count (N inputs + 1 output).
+    if (eq.components.size() != inputs.size() + 1) {
+        return std::nullopt;
+    }
+
+    std::vector<const DmlTensorInfo*> in_infos(inputs.size(), nullptr);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        in_infos[i] = LookupShape(value_shapes, inputs[i]);
+        if (!in_infos[i]) {
+            return std::nullopt;
+        }
+    }
+    auto* out_edge = LookupShape(value_shapes, outputs[0]);
+    DML_TENSOR_DATA_TYPE dtype = in_infos[0]->data_type;
+
+    std::vector<uint32_t> product_dims;
+    if (!ComputeEinsumProductDimensions(eq, in_infos, product_dims)) {
+        return std::nullopt;
+    }
+
+    auto out_labels = eq.ComponentLabels(eq.components.back());
+
+    // Un-padded (original-rank) sizes correlated with equation labels. value_shapes
+    // stores 4D-padded sizes; all label-indexed size reads below must use these.
+    std::vector<std::vector<uint32_t>> in_sizes(in_infos.size());
+    for (size_t i = 0; i < in_infos.size(); ++i) {
+        in_sizes[i] = EinsumOriginalSizes(*in_infos[i]);
+    }
+    // Output source sizes in output-label order: the ONNX output shape (un-padded) if
+    // present, else derived from the product dims per output label.
+    std::vector<uint32_t> out_src_sizes;
+    if (out_edge) {
+        out_src_sizes = EinsumOriginalSizes(*out_edge);
+    }
+    if (out_src_sizes.size() != out_labels.size()) {
+        out_src_sizes.clear();
+        for (uint32_t lbl : out_labels) {
+            out_src_sizes.push_back(product_dims[lbl]);
+        }
+    }
+
+    if (type == EinsumOpType::MatMul) {
+        // Axis roles via ORT's bitmask selection (DmlOperatorEinSum.cpp:124-157).
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        auto in1 = eq.ComponentLabels(eq.components[1]);
+        uint32_t in0_mask = EinsumBitMaskFromIndices(in0);
+        uint32_t in1_mask = EinsumBitMaskFromIndices(in1);
+        uint32_t out_mask = EinsumBitMaskFromIndices(out_labels);
+
+        auto find_and_clear = [](uint32_t& current, uint32_t constraint) -> uint32_t {
+            // Lowest set bit of (current & ~constraint); 32 if none (matches ORT).
+            uint32_t axis = CountLeastSignificantZeros(current & ~constraint);
+            if (axis < 32) {
+                current &= ~(1u << axis);
+            }
+            return axis;
+        };
+        uint32_t remaining = ~0u;
+        uint32_t reduction_axis = find_and_clear(remaining, out_mask);
+        uint32_t height_axis    = find_and_clear(remaining, in1_mask);
+        uint32_t width_axis     = find_and_clear(remaining, in0_mask);
+        uint32_t batch_axis     = find_and_clear(remaining, 0u);
+        uint32_t channel_axis   = find_and_clear(remaining, 0u);
+
+        auto project = [&](const std::vector<uint32_t>& sizes,
+                           const std::vector<uint32_t>& labels,
+                           const std::vector<uint32_t>& target,
+                           bool reduced_out) -> DmlTensorInfo {
+            std::vector<uint32_t> ps, pst;
+            ProjectToProductTensor(sizes, labels, product_dims, reduced_out, ps, pst);
+            std::vector<uint32_t> gs, gst;
+            GatherEinsumAxes(ps, pst, target, gs, gst);
+            return MakeEinsumTensor(gs, gst, dtype,
+                ComputeAlignedTotalBytes(sizes, dtype));
+        };
+
+        std::vector<uint32_t> a_target = { batch_axis, channel_axis, height_axis, reduction_axis };
+        std::vector<uint32_t> b_target = { batch_axis, channel_axis, width_axis, reduction_axis };
+        std::vector<uint32_t> o_target = { batch_axis, channel_axis, height_axis, width_axis };
+
+        auto a_tensor = project(in_sizes[0], in0, a_target, /*reduced_out*/ false);
+        auto b_tensor = project(in_sizes[1], in1, b_target, /*reduced_out*/ false);
+        // Output: scatter the ONNX output's packed strides (in output-label order) into
+        // product-tensor axes, then gather to the GEMM {batch,channel,height,width} axes
+        // (mirrors ORT's ReprojectTensorDescToGivenAxes, isReduced=false). The GEMM writes
+        // its result through these strides into the physical ONNX output buffer.
+        std::vector<uint32_t> ops, opst;
+        ProjectToProductTensor(out_src_sizes, out_labels, product_dims,
+                               /*is_reduced*/ false, ops, opst);
+        std::vector<uint32_t> ogs, ogst;
+        GatherEinsumAxes(ops, opst, o_target, ogs, ogst);
+        uint64_t out_bytes = ComputeAlignedTotalBytes(out_src_sizes, dtype);
+        auto out_tensor = MakeEinsumTensor(ogs, ogst, dtype, out_bytes);
+
+        auto storage = std::make_shared<DML_GEMM_OPERATOR_DESC>();
+        storage->CTensor = nullptr;
+        storage->TransA = DML_MATRIX_TRANSFORM_NONE;
+        storage->TransB = DML_MATRIX_TRANSFORM_TRANSPOSE;
+        storage->Alpha = 1.0f;
+        storage->Beta = 0.0f;
+        storage->FusedActivation = nullptr;
+
+        TranslatedOp result;
+        result.input_tensors = { a_tensor, b_tensor };
+        result.output_tensors = { out_tensor };
+        result.input_buffer_descs = { a_tensor.ToBufferDesc(), b_tensor.ToBufferDesc() };
+        result.input_tensor_descs.resize(2);
+        result.output_buffer_descs = { out_tensor.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_GEMM, storage.get() };
+        result.fixup = [storage](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->ATensor = &self.input_tensor_descs[0];
+            storage->BTensor = &self.input_tensor_descs[1];
+            storage->OutputTensor = &self.output_tensor_descs[0];
+        };
+        result.FixupPointers();
+        return result;
+    }
+
+    if (type == EinsumOpType::Multiply) {
+        // A,B projected to product tensor; output is the product tensor (contiguous).
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        auto in1 = eq.ComponentLabels(eq.components[1]);
+        std::vector<uint32_t> as, ast, bs, bst;
+        ProjectToProductTensor(in_sizes[0], in0, product_dims, false, as, ast);
+        ProjectToProductTensor(in_sizes[1], in1, product_dims, false, bs, bst);
+        auto a_tensor = MakeEinsumTensor(as, ast, dtype, ComputeAlignedTotalBytes(in_sizes[0], dtype));
+        auto b_tensor = MakeEinsumTensor(bs, bst, dtype, ComputeAlignedTotalBytes(in_sizes[1], dtype));
+        // Output reprojected (not reduced): strides scatter into the ONNX output buffer
+        // order via the output labels.
+        std::vector<uint32_t> os, ost;
+        ProjectToProductTensor(out_src_sizes, out_labels, product_dims,
+                               /*is_reduced*/ false, os, ost);
+        auto out_tensor = MakeEinsumTensor(os, ost, dtype,
+            ComputeAlignedTotalBytes(out_src_sizes, dtype));
+
+        auto storage = std::make_shared<DML_ELEMENT_WISE_MULTIPLY_OPERATOR_DESC>();
+        TranslatedOp result;
+        result.input_tensors = { a_tensor, b_tensor };
+        result.output_tensors = { out_tensor };
+        result.input_buffer_descs = { a_tensor.ToBufferDesc(), b_tensor.ToBufferDesc() };
+        result.input_tensor_descs.resize(2);
+        result.output_buffer_descs = { out_tensor.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_MULTIPLY, storage.get() };
+        result.fixup = [storage](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->ATensor = &self.input_tensor_descs[0];
+            storage->BTensor = &self.input_tensor_descs[1];
+            storage->OutputTensor = &self.output_tensor_descs[0];
+        };
+        result.FixupPointers();
+        return result;
+    }
+
+    if (type == EinsumOpType::Transpose) {
+        // Single input projected to the product tensor via strides; identity copy
+        // writes it out contiguously in output-label order.
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        std::vector<uint32_t> is, ist;
+        ProjectToProductTensor(in_sizes[0], in0, product_dims, false, is, ist);
+        // Reorder product axes into output-label order for both sizes and strides.
+        std::vector<uint32_t> proj_sizes, proj_strides;
+        GatherEinsumAxes(is, ist, out_labels, proj_sizes, proj_strides);
+        auto in_tensor = MakeEinsumTensor(proj_sizes, proj_strides, dtype,
+            ComputeAlignedTotalBytes(in_sizes[0], dtype));
+        auto out_tensor = MakeTensorInfo(out_src_sizes, dtype);
+
+        auto storage = std::make_shared<DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC>();
+        storage->ScaleBias = nullptr;
+        TranslatedOp result;
+        result.input_tensors = { in_tensor };
+        result.output_tensors = { out_tensor };
+        result.input_buffer_descs = { in_tensor.ToBufferDesc() };
+        result.input_tensor_descs.resize(1);
+        result.output_buffer_descs = { out_tensor.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_IDENTITY, storage.get() };
+        result.fixup = [storage](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->InputTensor = &self.input_tensor_descs[0];
+            storage->OutputTensor = &self.output_tensor_descs[0];
+        };
+        result.FixupPointers();
+        return result;
+    }
+
+    if (type == EinsumOpType::ReduceSum) {
+        // Single input projected to the product tensor; reduce along axes absent
+        // from the output (product axes whose size-1 in the reduced output tensor).
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        std::vector<uint32_t> is, ist;
+        ProjectToProductTensor(in_sizes[0], in0, product_dims, false, is, ist);
+        auto in_tensor = MakeEinsumTensor(is, ist, dtype,
+            ComputeAlignedTotalBytes(in_sizes[0], dtype));
+        // Output reprojected WITH strides (is_reduced=true), mirroring ORT's
+        // ReprojectTensorDescToProductTensor(output, isReduced=true): the ONNX output's
+        // packed strides scatter into product axes by output label, so the REDUCE writes
+        // results in output-label order (not product order). Reduced axes are the size-1
+        // product axes of this projection (matches ORT GetReductionAxes).
+        std::vector<uint32_t> os, ost;
+        ProjectToProductTensor(out_src_sizes, out_labels, product_dims,
+                               /*is_reduced*/ true, os, ost);
+        std::vector<uint32_t> reduced_axes;
+        for (uint32_t a = 0; a < os.size(); ++a) {
+            if (os[a] == 1u) {
+                reduced_axes.push_back(a);
+            }
+        }
+        // Pad reduced-axis indices to the 4D-padded rank used by in_tensor.
+        size_t pad = in_tensor.sizes.size() > product_dims.size()
+            ? in_tensor.sizes.size() - product_dims.size() : 0;
+        for (auto& a : reduced_axes) {
+            a += static_cast<uint32_t>(pad);
+        }
+        auto out_tensor = MakeEinsumTensor(os, ost, dtype,
+            ComputeAlignedTotalBytes(out_src_sizes, dtype));
+
+        struct EinsumReduceStorage {
+            DML_REDUCE_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes_vec;
+        };
+        auto storage = std::make_shared<EinsumReduceStorage>();
+        storage->desc.Function = DML_REDUCE_FUNCTION_SUM;
+        storage->axes_vec = reduced_axes;
+        storage->desc.AxisCount = static_cast<UINT>(storage->axes_vec.size());
+        storage->desc.Axes = storage->axes_vec.data();
+
+        TranslatedOp result;
+        result.input_tensors = { in_tensor };
+        result.output_tensors = { out_tensor };
+        result.input_buffer_descs = { in_tensor.ToBufferDesc() };
+        result.input_tensor_descs.resize(1);
+        result.output_buffer_descs = { out_tensor.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_REDUCE, &storage->desc };
+        result.fixup = [storage](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor = &self.input_tensor_descs[0];
+            storage->desc.OutputTensor = &self.output_tensor_descs[0];
+            storage->desc.Axes = storage->axes_vec.data();
+        };
+        result.FixupPointers();
+        return result;
+    }
+
+    // MultiplyReduceSum: primary MUL into the product tensor -> sub REDUCE(SUM) to output.
+    {
+        auto in0 = eq.ComponentLabels(eq.components[0]);
+        auto in1 = eq.ComponentLabels(eq.components[1]);
+        std::vector<uint32_t> as, ast, bs, bst;
+        ProjectToProductTensor(in_sizes[0], in0, product_dims, false, as, ast);
+        ProjectToProductTensor(in_sizes[1], in1, product_dims, false, bs, bst);
+        auto a_tensor = MakeEinsumTensor(as, ast, dtype, ComputeAlignedTotalBytes(in_sizes[0], dtype));
+        auto b_tensor = MakeEinsumTensor(bs, bst, dtype, ComputeAlignedTotalBytes(in_sizes[1], dtype));
+        // Intermediate product tensor (contiguous), passed mul -> reduce.
+        auto prod_tensor = MakeTensorInfo(product_dims, dtype);
+
+        // Output reprojected WITH strides (is_reduced=true) so the REDUCE writes in
+        // output-label order, not product order (mirrors ORT; same fix as ReduceSum).
+        // Reduced axes = the size-1 product axes of this projection.
+        std::vector<uint32_t> os, ost;
+        ProjectToProductTensor(out_src_sizes, out_labels, product_dims,
+                               /*is_reduced*/ true, os, ost);
+        std::vector<uint32_t> reduced_axes;
+        for (uint32_t a = 0; a < os.size(); ++a) {
+            if (os[a] == 1u) {
+                reduced_axes.push_back(a);
+            }
+        }
+        size_t pad = prod_tensor.sizes.size() > product_dims.size()
+            ? prod_tensor.sizes.size() - product_dims.size() : 0;
+        for (auto& a : reduced_axes) {
+            a += static_cast<uint32_t>(pad);
+        }
+        auto out_tensor = MakeEinsumTensor(os, ost, dtype,
+            ComputeAlignedTotalBytes(out_src_sizes, dtype));
+
+        // Primary: MUL(a, b) -> product tensor.
+        auto mul_store = std::make_shared<DML_ELEMENT_WISE_MULTIPLY_OPERATOR_DESC>();
+        TranslatedOp result;
+        result.input_tensors = { a_tensor, b_tensor };
+        result.output_tensors = { prod_tensor };
+        result.input_buffer_descs = { a_tensor.ToBufferDesc(), b_tensor.ToBufferDesc() };
+        result.input_tensor_descs.resize(2);
+        result.output_buffer_descs = { prod_tensor.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = mul_store;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_MULTIPLY, mul_store.get() };
+        result.fixup = [mul_store](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            mul_store->ATensor = &self.input_tensor_descs[0];
+            mul_store->BTensor = &self.input_tensor_descs[1];
+            mul_store->OutputTensor = &self.output_tensor_descs[0];
+        };
+        result.FixupPointers();
+
+        // Sub 0: REDUCE(SUM) of the product -> output. Input comes from primary output.
+        struct EinsumReduceStorage {
+            DML_REDUCE_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes_vec;
+        };
+        auto red_store = std::make_shared<EinsumReduceStorage>();
+        red_store->desc.Function = DML_REDUCE_FUNCTION_SUM;
+        red_store->axes_vec = reduced_axes;
+        red_store->desc.AxisCount = static_cast<UINT>(red_store->axes_vec.size());
+        red_store->desc.Axes = red_store->axes_vec.data();
+
+        SubNode reduce_node;
+        reduce_node.input_tensors = { prod_tensor };
+        reduce_node.output_tensors = { out_tensor };
+        reduce_node.input_buffer_descs = { prod_tensor.ToBufferDesc() };
+        reduce_node.input_tensor_descs.resize(1);
+        reduce_node.output_buffer_descs = { out_tensor.ToBufferDesc() };
+        reduce_node.output_tensor_descs.resize(1);
+        reduce_node.desc_storage = red_store;
+        reduce_node.op_desc = { DML_OPERATOR_REDUCE, &red_store->desc };
+        reduce_node.input_from = { {-1, 0} };  // from primary output
+        reduce_node.fixup = [red_store](SubNode& self) {
+            RebuildSubNodePointers(self);
+            red_store->desc.InputTensor = &self.input_tensor_descs[0];
+            red_store->desc.OutputTensor = &self.output_tensor_descs[0];
+            red_store->desc.Axes = red_store->axes_vec.data();
+        };
+        reduce_node.FixupPointers();
+
+        result.sub_nodes = { std::move(reduce_node) };
+        return result;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MatMul → DML_OPERATOR_GEMM
 // ---------------------------------------------------------------------------
@@ -445,17 +1199,45 @@ static std::optional<TranslatedOp> TranslateMatMul(
         if (b_sizes[d] == 1) { b_sizes[d] = bd; b_strides[d] = 0; }
     }
 
-    // Pad to 4D.
+    // DML GEMM is 4D max (2 batch dims). For rank > 4 (N-D batched matmul) collapse the batch
+    // dims (all but the last 2) down to <= 2 by merging adjacent dims that are mergeable in BOTH
+    // inputs — contiguous (stride[i] == size[i+1]*stride[i+1]) or both broadcast (stride 0). This
+    // handles the broadcast variants (a broadcast dim stays stride-0 across the merge). If no
+    // adjacent pair is mergeable in both, bail out (rare).
+    auto merge_dim = [](std::vector<uint32_t>& sz, std::vector<uint32_t>& st, size_t i) {
+        uint32_t new_stride = (st[i] == 0 && st[i + 1] == 0) ? 0u : st[i + 1];
+        sz[i] = sz[i] * sz[i + 1];
+        st[i] = new_stride;
+        sz.erase(sz.begin() + i + 1);
+        st.erase(st.begin() + i + 1);
+    };
+    while (a_sizes.size() > 4) {
+        size_t nbatch = a_sizes.size() - 2;
+        bool merged = false;
+        for (size_t i = 0; i + 1 < nbatch; ++i) {
+            bool a_ok = (a_strides[i] == a_sizes[i + 1] * a_strides[i + 1]) || (a_strides[i] == 0 && a_strides[i + 1] == 0);
+            bool b_ok = (b_strides[i] == b_sizes[i + 1] * b_strides[i + 1]) || (b_strides[i] == 0 && b_strides[i + 1] == 0);
+            if (a_ok && b_ok) { merge_dim(a_sizes, a_strides, i); merge_dim(b_sizes, b_strides, i); merged = true; break; }
+        }
+        if (!merged) return std::nullopt;
+    }
+
+    // Pad UP to 4D (DML GEMM minimum). The M/K/N and batch handling below is rank-agnostic.
     while (a_sizes.size() < 4) { a_sizes.insert(a_sizes.begin(), 1u); a_strides.insert(a_strides.begin(), 0u); }
     while (b_sizes.size() < 4) { b_sizes.insert(b_sizes.begin(), 1u); b_strides.insert(b_strides.begin(), 0u); }
 
-    uint32_t M = a_sizes[2];
-    uint32_t K_a = a_sizes[3];
-    uint32_t K_b = b_sizes[2];
-    uint32_t N = b_sizes[3];
+    size_t rank = a_sizes.size();  // == b_sizes.size() after rank equalization + padding
+    uint32_t M = a_sizes[rank - 2];
+    uint32_t K_a = a_sizes[rank - 1];
+    uint32_t K_b = b_sizes[rank - 2];
+    uint32_t N = b_sizes[rank - 1];
     if (K_a != K_b) return std::nullopt;
 
-    std::vector<uint32_t> c_sizes = { a_sizes[0], a_sizes[1], M, N };
+    // Output batch dims = broadcast of A/B batch dims; matmul replaces the last two dims.
+    std::vector<uint32_t> c_sizes;
+    for (size_t d = 0; d + 2 < rank; ++d) c_sizes.push_back(std::max(a_sizes[d], b_sizes[d]));
+    c_sizes.push_back(M);
+    c_sizes.push_back(N);
 
     uint64_t a_bytes = ComputeAlignedTotalBytes(a_info->sizes, dtype);
     uint64_t b_bytes = ComputeAlignedTotalBytes(b_info->sizes, dtype);
@@ -469,9 +1251,12 @@ static std::optional<TranslatedOp> TranslateMatMul(
     b_tensor.strides = b_strides;
 
     auto* out_edge = LookupShape(value_shapes, outputs[0]);
-    auto c_tensor = out_edge ? MakeTensorInfo(out_edge->sizes, dtype)
-                             : MakeTensorInfo(c_sizes, dtype);
-    if (!out_edge) c_tensor.total_bytes = c_bytes;
+    // For a collapsed N-D matmul the ONNX output edge is >4D; use the collapsed 4D c_sizes for the
+    // DML output desc (same contiguous buffer, row-major order preserved).
+    bool use_collapsed = (out_edge && out_edge->sizes.size() > 4);
+    auto c_tensor = (out_edge && !use_collapsed) ? MakeTensorInfo(out_edge->sizes, dtype)
+                                                 : MakeTensorInfo(c_sizes, dtype);
+    if (!out_edge || use_collapsed) c_tensor.total_bytes = c_bytes;
 
     auto storage = std::make_shared<DML_GEMM_OPERATOR_DESC>();
     storage->CTensor = nullptr;
@@ -1313,6 +2098,193 @@ static std::optional<TranslatedOp> TranslateReduce(
     return result;
 }
 
+// Numerically stable ReduceLogSumExp = max + log(sum(exp(x - max))).
+// DML_REDUCE_FUNCTION_LOG_SUM_EXP on this backend evaluates exp(x) directly and
+// overflows to +/-Inf for large-magnitude inputs, so decompose into a DML graph:
+//   m = ReduceMax(x)         (keepdims, for broadcast)
+//   s = x - m                (<= 0, so exp(s) is in (0,1] and cannot overflow)
+//   l = ReduceLogSumExp(s)   (now stable)
+//   y = l + m
+static std::optional<TranslatedOp> TranslateReduceLogSumExpStable(
+    const OrtApi& ort_api,
+    const NodeView& node,
+    const std::unordered_map<std::string, DmlTensorInfo>& value_shapes,
+    const std::unordered_map<std::string, const OrtValue*>& initializers) {
+    auto inputs = GetInputNames(ort_api, node);
+    auto outputs = GetOutputNames(ort_api, node);
+    if (inputs.empty() || outputs.empty()) return std::nullopt;
+    auto* in_info = LookupShape(value_shapes, inputs[0]);
+    if (!in_info) return std::nullopt;
+
+    OrtNodeAdapter adapter(node, ort_api);
+    int64_t noop_with_empty_axes = adapter.GetAttributeInt("noop_with_empty_axes", 0);
+
+    // Axes resolution mirrors TranslateReduce (opset-13 input vs opset<13 attr).
+    std::vector<int64_t> axes_i64;
+    if (inputs.size() > 1 && !inputs[1].empty()) {
+        auto it = initializers.find(inputs[1]);
+        if (it != initializers.end() && it->second) {
+            OrtTensorTypeAndShapeInfo* tsi = nullptr;
+            ort_api.GetTensorTypeAndShape(const_cast<OrtValue*>(it->second), &tsi);
+            if (tsi) {
+                size_t count = 0;
+                ort_api.GetTensorShapeElementCount(tsi, &count);
+                ort_api.ReleaseTensorTypeAndShapeInfo(tsi);
+                void* data = nullptr;
+                OrtStatus* st = ort_api.GetTensorMutableData(const_cast<OrtValue*>(it->second), &data);
+                if (st) { ort_api.ReleaseStatus(st); }
+                else if (data && count > 0) {
+                    auto* vals = static_cast<const int64_t*>(data);
+                    axes_i64.assign(vals, vals + count);
+                }
+            }
+        }
+    } else {
+        axes_i64 = adapter.GetAttributeInts("axes");
+    }
+
+    size_t padded_rank = in_info->sizes.size();
+    size_t orig_rank = in_info->original_rank ? in_info->original_rank : padded_rank;
+    size_t pad_offset = padded_rank - orig_rank;
+    std::vector<uint32_t> axes;
+    if (axes_i64.empty()) {
+        if (noop_with_empty_axes) return std::nullopt;
+        axes.resize(padded_rank);
+        std::iota(axes.begin(), axes.end(), 0u);
+    } else {
+        for (int64_t a : axes_i64) {
+            if (a < 0) a += static_cast<int64_t>(orig_rank);
+            a += static_cast<int64_t>(pad_offset);
+            axes.push_back(static_cast<uint32_t>(a));
+        }
+    }
+
+    // full = input shape; red = reduced shape with keepdims (reduced axes -> 1),
+    // used both as the broadcast source for the subtract and as the final output
+    // buffer (same element layout as the squeezed ONNX output).
+    std::vector<uint32_t> full = in_info->sizes;
+    std::vector<uint32_t> red = full;
+    for (uint32_t ax : axes) if (ax < red.size()) red[ax] = 1u;
+
+    auto dt = in_info->data_type;
+    DmlTensorInfo t_full = MakeTensorInfo(full, dt);
+    DmlTensorInfo t_red  = MakeTensorInfo(red, dt);
+
+    auto bc = BroadcastShapes(t_full, t_red);  // subtract: x (full) - m (red broadcast to full)
+    if (!bc) return std::nullopt;
+
+    // ---- Primary: Identity(x) so sub_nodes can reference the original x via {-1,0}. ----
+    auto id_storage = std::make_shared<DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC>();
+    TranslatedOp result;
+    result.input_tensors  = { t_full };
+    result.output_tensors = { t_full };
+    result.input_buffer_descs  = { t_full.ToBufferDesc() };
+    result.input_tensor_descs.resize(1);
+    result.output_buffer_descs = { t_full.ToBufferDesc() };
+    result.output_tensor_descs.resize(1);
+    result.desc_storage = id_storage;
+    result.op_desc = { DML_OPERATOR_ELEMENT_WISE_IDENTITY, id_storage.get() };
+    result.fixup = [id_storage](TranslatedOp& self) {
+        RebuildTensorDescPointers(self);
+        id_storage->InputTensor  = &self.input_tensor_descs[0];
+        id_storage->OutputTensor = &self.output_tensor_descs[0];
+    };
+    result.FixupPointers();
+
+    struct ReduceDesc { DML_REDUCE_OPERATOR_DESC desc{}; std::vector<uint32_t> axes_vec; };
+
+    // ---- Sub 0: m = ReduceMax(x) ----
+    auto max_store = std::make_shared<ReduceDesc>();
+    max_store->axes_vec = axes;
+    max_store->desc.Function = DML_REDUCE_FUNCTION_MAX;
+    max_store->desc.AxisCount = static_cast<UINT>(max_store->axes_vec.size());
+    max_store->desc.Axes = max_store->axes_vec.data();
+    SubNode max_node;
+    max_node.input_tensors  = { t_full };
+    max_node.output_tensors = { t_red };
+    max_node.input_buffer_descs  = { t_full.ToBufferDesc() };
+    max_node.input_tensor_descs.resize(1);
+    max_node.output_buffer_descs = { t_red.ToBufferDesc() };
+    max_node.output_tensor_descs.resize(1);
+    max_node.desc_storage = max_store;
+    max_node.op_desc = { DML_OPERATOR_REDUCE, &max_store->desc };
+    max_node.input_from = { {-1, 0} };
+    max_node.fixup = [max_store](SubNode& self) {
+        RebuildSubNodePointers(self);
+        max_store->desc.InputTensor  = &self.input_tensor_descs[0];
+        max_store->desc.OutputTensor = &self.output_tensor_descs[0];
+        max_store->desc.Axes = max_store->axes_vec.data();
+    };
+    max_node.FixupPointers();
+
+    // ---- Sub 1: s = x - m  (m broadcast from red to full) ----
+    auto sub_store = std::make_shared<DML_ELEMENT_WISE_SUBTRACT_OPERATOR_DESC>();
+    SubNode sub_node;
+    sub_node.input_tensors  = { bc->a, bc->b };
+    sub_node.output_tensors = { t_full };
+    sub_node.input_buffer_descs  = { bc->a.ToBufferDesc(), bc->b.ToBufferDesc() };
+    sub_node.input_tensor_descs.resize(2);
+    sub_node.output_buffer_descs = { t_full.ToBufferDesc() };
+    sub_node.output_tensor_descs.resize(1);
+    sub_node.desc_storage = sub_store;
+    sub_node.op_desc = { DML_OPERATOR_ELEMENT_WISE_SUBTRACT, sub_store.get() };
+    sub_node.input_from = { {-1, 0}, {0, 0} };  // A = x (primary), B = m (sub0)
+    sub_node.fixup = [sub_store](SubNode& self) {
+        RebuildSubNodePointers(self);
+        sub_store->ATensor      = &self.input_tensor_descs[0];
+        sub_store->BTensor      = &self.input_tensor_descs[1];
+        sub_store->OutputTensor = &self.output_tensor_descs[0];
+    };
+    sub_node.FixupPointers();
+
+    // ---- Sub 2: l = ReduceLogSumExp(s) ----
+    auto lse_store = std::make_shared<ReduceDesc>();
+    lse_store->axes_vec = axes;
+    lse_store->desc.Function = DML_REDUCE_FUNCTION_LOG_SUM_EXP;
+    lse_store->desc.AxisCount = static_cast<UINT>(lse_store->axes_vec.size());
+    lse_store->desc.Axes = lse_store->axes_vec.data();
+    SubNode lse_node;
+    lse_node.input_tensors  = { t_full };
+    lse_node.output_tensors = { t_red };
+    lse_node.input_buffer_descs  = { t_full.ToBufferDesc() };
+    lse_node.input_tensor_descs.resize(1);
+    lse_node.output_buffer_descs = { t_red.ToBufferDesc() };
+    lse_node.output_tensor_descs.resize(1);
+    lse_node.desc_storage = lse_store;
+    lse_node.op_desc = { DML_OPERATOR_REDUCE, &lse_store->desc };
+    lse_node.input_from = { {1, 0} };  // from sub_node (subtract)
+    lse_node.fixup = [lse_store](SubNode& self) {
+        RebuildSubNodePointers(self);
+        lse_store->desc.InputTensor  = &self.input_tensor_descs[0];
+        lse_store->desc.OutputTensor = &self.output_tensor_descs[0];
+        lse_store->desc.Axes = lse_store->axes_vec.data();
+    };
+    lse_node.FixupPointers();
+
+    // ---- Sub 3: y = l + m  (both red; output buffer == squeezed ONNX output) ----
+    auto add_store = std::make_shared<DML_ELEMENT_WISE_ADD_OPERATOR_DESC>();
+    SubNode add_node;
+    add_node.input_tensors  = { t_red, t_red };
+    add_node.output_tensors = { t_red };
+    add_node.input_buffer_descs  = { t_red.ToBufferDesc(), t_red.ToBufferDesc() };
+    add_node.input_tensor_descs.resize(2);
+    add_node.output_buffer_descs = { t_red.ToBufferDesc() };
+    add_node.output_tensor_descs.resize(1);
+    add_node.desc_storage = add_store;
+    add_node.op_desc = { DML_OPERATOR_ELEMENT_WISE_ADD, add_store.get() };
+    add_node.input_from = { {2, 0}, {0, 0} };  // A = l (sub2), B = m (sub0)
+    add_node.fixup = [add_store](SubNode& self) {
+        RebuildSubNodePointers(self);
+        add_store->ATensor      = &self.input_tensor_descs[0];
+        add_store->BTensor      = &self.input_tensor_descs[1];
+        add_store->OutputTensor = &self.output_tensor_descs[0];
+    };
+    add_node.FixupPointers();
+
+    result.sub_nodes = { std::move(max_node), std::move(sub_node), std::move(lse_node), std::move(add_node) };
+    return result;
+}
+
 // ArgMax / ArgMin share same descriptor layout: AxisCount/Axes array, not a single Axis.
 template <DML_OPERATOR_TYPE OpType, typename DescType>
 static std::optional<TranslatedOp> TranslateArgMaxMin(
@@ -1596,6 +2568,14 @@ static std::optional<TranslatedOp> TranslateConvImpl(
     }
 
     auto k = ReadConvKernelArgs(adapter, x_sizes);
+    // kernel_shape is optional in ONNX; ReadConvKernelArgs defaults missing dims to 1. For
+    // Conv/ConvTranspose the kernel spatial size IS the filter's spatial dims, so derive it from
+    // the (already layout-normalized NCHW) filter. Without this, a node that omits the attribute
+    // (e.g. WebNN-lowered ConvTranspose) gets kernel_shape=[1,1] -> wrong output size and padding
+    // derivation -> wrong crop (outputs the top-left instead of the cropped region).
+    if (w_sizes.size() >= 2u + k.spatial_dim_count) {
+        k.kernel_shape.assign(w_sizes.begin() + 2, w_sizes.begin() + 2 + k.spatial_dim_count);
+    }
     DML_TENSOR_DATA_TYPE dtype = x_info->data_type;
 
     // Resolve auto_pad for forward convolution (computes padding from input dims).
@@ -1666,10 +2646,18 @@ static std::optional<TranslatedOp> TranslateConvImpl(
     // For backward conv, recompute DML padding from the known output shape.
     // Matches ORT's InitializeKernelAndShapesTransposed logic: uses raw windowSize,
     // not dilated kernel size, for the padding derivation.
+    //
+    // ONNX output_padding does NOT append zeros — it enlarges the output by keeping
+    // more of the real transpose convolution, i.e. it REDUCES the end crop. So derive
+    // the base symmetric padding from the output shape MINUS output_padding, then
+    // reduce end padding by output_padding. Any residual that cannot be absorbed by
+    // the end crop (e.g. output_padding with no padding at all) falls through to DML's
+    // OutputPadding field (which does append zeros) — stored back into k.output_padding.
     if (direction == DML_CONVOLUTION_DIRECTION_BACKWARD) {
         for (uint32_t d = 0; d < k.spatial_dim_count; ++d) {
             uint32_t in_d = x_sizes[2 + d];
-            uint32_t out_d = out_sizes[2 + d];
+            uint32_t op_d = d < k.output_padding.size() ? k.output_padding[d] : 0u;
+            uint32_t out_d = out_sizes[2 + d] - op_d;
             uint32_t window_size = k.kernel_shape[d];
             uint32_t st = k.strides[d];
             int32_t paddings = static_cast<int32_t>((in_d - 1) * st + window_size) - static_cast<int32_t>(out_d);
@@ -1680,6 +2668,9 @@ static std::optional<TranslatedOp> TranslateConvImpl(
                 k.start_padding[d] = static_cast<uint32_t>(paddings + 1) / 2;
             }
             k.end_padding[d] = static_cast<uint32_t>(paddings) - k.start_padding[d];
+            uint32_t reduce = std::min(op_d, k.end_padding[d]);
+            k.end_padding[d] -= reduce;
+            if (d < k.output_padding.size()) k.output_padding[d] = op_d - reduce;  // residual → DML OutputPadding
         }
     }
 
@@ -1725,9 +2716,11 @@ static std::optional<TranslatedOp> TranslateConvImpl(
     storage->dilations    = k.dilations;
     storage->start_pad    = k.start_padding;
     storage->end_pad      = k.end_padding;
-    // ORT zeros output_padding before sending to DML — the ONNX output_padding
-    // is only used to compute the output shape, not passed to the DML operator.
+    // Pass ONNX output_padding to DML's OutputPadding (end-side only); the backward
+    // padding recompute above excludes it so start/end padding stays the real ONNX pads.
     storage->out_pad.assign(k.spatial_dim_count, 0u);
+    for (uint32_t d = 0; d < k.spatial_dim_count && d < k.output_padding.size(); ++d)
+        storage->out_pad[d] = k.output_padding[d];
 
     // Parse fused activation (DmlFusedConv/DmlFusedConvTranspose set these attributes).
     std::string fused_act = adapter.GetAttributeString("activation", "");
@@ -1843,11 +2836,12 @@ static std::optional<TranslatedOp> TranslateAveragePool(
     uint32_t spatial = static_cast<uint32_t>(in_sizes.size()) - 2;
     if (spatial < 1) spatial = 1;
 
-    std::vector<uint32_t> window_size, strides, start_pad, end_pad;
+    std::vector<uint32_t> window_size, strides, start_pad, end_pad, dilations;
     if (global) {
         // Pool over entire spatial extent.
         for (uint32_t i = 0; i < spatial; ++i) window_size.push_back(in_sizes[2 + i]);
         strides.assign(spatial, 1u);
+        dilations.assign(spatial, 1u);
         start_pad.assign(spatial, 0u);
         end_pad.assign(spatial, 0u);
     } else {
@@ -1888,7 +2882,14 @@ static std::optional<TranslatedOp> TranslateAveragePool(
     storage->strides     = strides;
     storage->start_pad   = start_pad;
     storage->end_pad     = end_pad;
-    storage->dilations.assign(spatial, 1u);
+    // Honor the dilations attribute (WebNN averagePool2d / ONNX AveragePool opset-19)
+    // instead of hardcoding 1 — otherwise dilated windows average the wrong elements.
+    if (!global) {
+        auto di = adapter.GetAttributeInts("dilations");
+        for (int64_t v : di) dilations.push_back(static_cast<uint32_t>(v));
+        while (dilations.size() < spatial) dilations.push_back(1u);
+    }
+    storage->dilations = dilations;
     storage->desc.DimensionCount = spatial;
     storage->desc.WindowSize     = storage->window_size.data();
     storage->desc.Strides        = storage->strides.data();
@@ -1977,8 +2978,32 @@ static std::optional<TranslatedOp> TranslateMaxPool(
         }
     }
 
-    auto in_tensor  = MakeTensorInfo(in_sizes,  in_info->data_type);
-    auto out_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
+    // DML MAX_POOLING2 pads with -FLT_MAX, so an output cell whose window lies wholly in
+    // padding (which outputShapeRounding=ceil can create) would emit -FLT_MAX. WebNN defines
+    // such ceil cells as 0. Compute the DML-native (floor) pooling, then zero-pad the result
+    // up to the requested (ceil) output size so the trailing all-padding cells become 0.
+    // Count output cells whose window actually touches real input; trailing cells (which
+    // outputShapeRounding=ceil can create) have an all-padding window that DML fills with
+    // -FLT_MAX but WebNN defines as 0. Pool only the valid cells (adjusting end padding so
+    // DML emits exactly that many), then zero-pad up to the requested output size.
+    std::vector<uint32_t> valid_sizes = out_sizes;
+    std::vector<uint32_t> tail_pad(in_sizes.size(), 0u);
+    bool needs_zero_pad = false;
+    for (uint32_t d = 0; d < spatial; ++d) {
+        uint32_t dk = (window_size[d] - 1) * dilations[d] + 1;
+        // #windows whose start (o*stride - start_pad) is < in_size = ceil((in+start)/stride)
+        uint32_t valid = (in_sizes[2 + d] + start_pad[d] + strides[d] - 1) / strides[d];
+        if (valid > out_sizes[2 + d]) valid = out_sizes[2 + d];
+        if (valid < 1) valid = 1;
+        valid_sizes[2 + d] = valid;
+        if (valid < out_sizes[2 + d]) { tail_pad[2 + d] = out_sizes[2 + d] - valid; needs_zero_pad = true; }
+        int64_t need_end = static_cast<int64_t>(valid - 1) * strides[d] + dk
+                           - static_cast<int64_t>(in_sizes[2 + d]) - static_cast<int64_t>(start_pad[d]);
+        end_pad[d] = need_end > 0 ? static_cast<uint32_t>(need_end) : 0u;
+    }
+
+    auto in_tensor   = MakeTensorInfo(in_sizes,    in_info->data_type);
+    auto pool_tensor = MakeTensorInfo(valid_sizes, in_info->data_type);
 
     struct MaxPoolStorage {
         DML_MAX_POOLING2_OPERATOR_DESC desc{};
@@ -2000,10 +3025,10 @@ static std::optional<TranslatedOp> TranslateMaxPool(
 
     TranslatedOp result;
     result.input_tensors = { in_tensor };
-    result.output_tensors = { out_tensor };
+    result.output_tensors = { pool_tensor };
     result.input_buffer_descs = { in_tensor.ToBufferDesc() };
     result.input_tensor_descs.resize(1);
-    result.output_buffer_descs = { out_tensor.ToBufferDesc() };
+    result.output_buffer_descs = { pool_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
     result.desc_storage = storage;
     result.op_desc = { DML_OPERATOR_MAX_POOLING2, &storage->desc };
@@ -2018,6 +3043,42 @@ static std::optional<TranslatedOp> TranslateMaxPool(
         storage->desc.EndPadding   = storage->end_pad.data();
     };
     result.FixupPointers();
+
+    if (needs_zero_pad) {
+        // Sub 0: zero-pad the floor-size pooling result up to the ceil output size.
+        auto ceil_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
+        struct PadStorage {
+            DML_PADDING_OPERATOR_DESC desc{};
+            std::vector<uint32_t> start_pad, end_pad;
+        };
+        auto pstore = std::make_shared<PadStorage>();
+        pstore->start_pad.assign(out_sizes.size(), 0u);
+        pstore->end_pad = tail_pad;
+        pstore->desc.PaddingMode    = DML_PADDING_MODE_CONSTANT;
+        pstore->desc.PaddingValue   = 0.0f;
+        pstore->desc.DimensionCount = static_cast<UINT>(out_sizes.size());
+        pstore->desc.StartPadding   = pstore->start_pad.data();
+        pstore->desc.EndPadding     = pstore->end_pad.data();
+        SubNode pad_node;
+        pad_node.input_tensors  = { pool_tensor };
+        pad_node.output_tensors = { ceil_tensor };
+        pad_node.input_buffer_descs  = { pool_tensor.ToBufferDesc() };
+        pad_node.input_tensor_descs.resize(1);
+        pad_node.output_buffer_descs = { ceil_tensor.ToBufferDesc() };
+        pad_node.output_tensor_descs.resize(1);
+        pad_node.desc_storage = pstore;
+        pad_node.op_desc = { DML_OPERATOR_PADDING, &pstore->desc };
+        pad_node.input_from = { {-1, 0} };
+        pad_node.fixup = [pstore](SubNode& self) {
+            RebuildSubNodePointers(self);
+            pstore->desc.InputTensor  = &self.input_tensor_descs[0];
+            pstore->desc.OutputTensor = &self.output_tensor_descs[0];
+            pstore->desc.StartPadding = pstore->start_pad.data();
+            pstore->desc.EndPadding   = pstore->end_pad.data();
+        };
+        pad_node.FixupPointers();
+        result.sub_nodes = { std::move(pad_node) };
+    }
     return result;
 }
 
@@ -2402,26 +3463,44 @@ static std::optional<TranslatedOp> TranslatePad(
     if (mode_str == "wrap")     mode = DML_PADDING_MODE_WRAP;
 
     size_t rank = in_info->sizes.size();
-    // pads input: [begin_0, begin_1, ..., end_0, end_1, ...]
+    // ONNX pads = [begin_0..begin_{P-1}, end_0..end_{P-1}] where P = pad_rank is the
+    // number of *padded* axes. P usually equals the input rank, but in a fused Q/DQ
+    // subgraph ORT may rank-promote the Pad's input/output tensors (e.g. 2D [2,3] ->
+    // 4D [1,1,2,3]) while leaving the pads tensor at its original length (2*2=4). Using
+    // the input rank to index the pads then reads past the end -> garbage EndPadding ->
+    // DML CreateOperator E_INVALIDARG. So derive pad_rank from the pads length itself and
+    // align the pads to the TRAILING pad_rank axes (leading axes get 0 padding).
     std::vector<uint32_t> start_pad(rank, 0u), end_pad(rank, 0u);
+    auto apply_pads = [&](auto&& read, size_t count) {
+        size_t pad_rank = count / 2;                      // padded axes
+        if (pad_rank == 0 || pad_rank > rank) pad_rank = std::min(pad_rank, rank);
+        size_t off = rank - pad_rank;                     // leading axes stay 0
+        for (size_t i = 0; i < pad_rank; ++i) {
+            start_pad[off + i] = static_cast<uint32_t>(read(i));
+            end_pad[off + i]   = static_cast<uint32_t>(read(pad_rank + i));
+        }
+    };
     if (inputs.size() > 1 && !inputs[1].empty()) {
-        // Opset 11+: pads from input[1] tensor
+        // Opset 11+: pads from input[1] tensor. Its length (2*pad_rank) is authoritative.
         auto it = initializers.find(inputs[1]);
         if (it != initializers.end() && it->second) {
             void* data = nullptr;
             ort_api.GetTensorMutableData(const_cast<OrtValue*>(it->second), &data);
             if (data) {
-                auto* pads = static_cast<const int64_t*>(data);
-                for (size_t i = 0; i < rank; ++i) start_pad[i] = static_cast<uint32_t>(pads[i]);
-                for (size_t i = 0; i < rank; ++i) end_pad[i]   = static_cast<uint32_t>(pads[rank + i]);
+                const int64_t* pads = static_cast<const int64_t*>(data);
+                size_t pads_count = 2 * rank;             // fallback
+                if (auto* pinfo = LookupShape(value_shapes, inputs[1])) {
+                    size_t n = 1; for (uint32_t s : pinfo->sizes) n *= s;
+                    if (n > 0) pads_count = n;
+                }
+                apply_pads([&](size_t j){ return pads[j]; }, pads_count);
             }
         }
     } else {
-        // Opset 7: pads from attribute
+        // Opset 7: pads from attribute.
         auto pads_attr = adapter.GetAttributeInts("pads");
-        if (pads_attr.size() >= 2 * rank) {
-            for (size_t i = 0; i < rank; ++i) start_pad[i] = static_cast<uint32_t>(pads_attr[i]);
-            for (size_t i = 0; i < rank; ++i) end_pad[i]   = static_cast<uint32_t>(pads_attr[rank + i]);
+        if (pads_attr.size() >= 2) {
+            apply_pads([&](size_t j){ return pads_attr[j]; }, pads_attr.size());
         }
     }
 
@@ -2441,8 +3520,18 @@ static std::optional<TranslatedOp> TranslatePad(
         for (size_t d = 0; d < rank; ++d) out_sizes[d] = in_info->sizes[d] + start_pad[d] + end_pad[d];
     }
 
-    auto in_tensor  = MakeTensorInfo(in_info->sizes, in_info->data_type);
-    auto out_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
+    // The padding arrays and DimensionCount above are expanded to padded_rank
+    // (>=4D). DML requires the input/output tensor ranks to match
+    // DimensionCount, so expand the tensor shapes to the same rank by
+    // prepending leading 1s. For inputs already >=4D this is a no-op
+    // (pad_count==0). Without this, a sub-4D Pad (e.g. 2D [2,3] inside a Q/DQ
+    // subgraph) builds a 4D desc over 2D tensors -> CreateOperator E_INVALIDARG.
+    std::vector<uint32_t> in_sizes_4d(pad_count, 1u), out_sizes_4d(pad_count, 1u);
+    in_sizes_4d.insert(in_sizes_4d.end(), in_info->sizes.begin(), in_info->sizes.end());
+    out_sizes_4d.insert(out_sizes_4d.end(), out_sizes.begin(), out_sizes.end());
+
+    auto in_tensor  = MakeTensorInfo(in_sizes_4d, in_info->data_type);
+    auto out_tensor = MakeTensorInfo(out_sizes_4d, in_info->data_type);
 
     struct PadStorage {
         DML_PADDING1_OPERATOR_DESC desc{};
@@ -2452,9 +3541,39 @@ static std::optional<TranslatedOp> TranslatePad(
     auto storage = std::make_shared<PadStorage>();
     storage->start_pad = dml_start;
     storage->end_pad   = dml_end;
+    // Constant pad value: ONNX Pad opset 11+ carries it as input[2] (a scalar of the
+    // data dtype); opset 7 as the 'value' float attribute. Defaults to 0. Without this
+    // the border is always padded with 0 (correct only when value==0), so a constant
+    // pad with value!=0 produces wrong output (e.g. 0 instead of the expected fill).
+    DML_SCALAR_UNION pad_value{};  // zero-initialized
+    if (inputs.size() > 2 && !inputs[2].empty()) {
+        auto cit = initializers.find(inputs[2]);
+        if (cit != initializers.end() && cit->second) {
+            void* cdata = nullptr;
+            ort_api.GetTensorMutableData(const_cast<OrtValue*>(cit->second), &cdata);
+            if (cdata) {
+                switch (in_info->data_type) {
+                    case DML_TENSOR_DATA_TYPE_FLOAT32: pad_value.Float32 = *static_cast<const float*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_FLOAT16: pad_value.UInt16  = *static_cast<const uint16_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_INT32:   pad_value.Int32   = *static_cast<const int32_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_UINT32:  pad_value.UInt32  = *static_cast<const uint32_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_INT64:   pad_value.Int64   = *static_cast<const int64_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_UINT64:  pad_value.UInt64  = *static_cast<const uint64_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_INT16:   pad_value.Int16   = *static_cast<const int16_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_UINT16:  pad_value.UInt16  = *static_cast<const uint16_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_INT8:    pad_value.Int8    = *static_cast<const int8_t*>(cdata); break;
+                    case DML_TENSOR_DATA_TYPE_UINT8:   pad_value.UInt8   = *static_cast<const uint8_t*>(cdata); break;
+                    default: break;
+                }
+            }
+        }
+    } else if (in_info->data_type == DML_TENSOR_DATA_TYPE_FLOAT32) {
+        pad_value.Float32 = adapter.GetAttributeFloat("value", 0.0f);
+    }
+
     storage->desc.PaddingMode      = mode;
     storage->desc.PaddingValueDataType = in_info->data_type;
-    storage->desc.PaddingValue     = {};  // zero-initialized DML_SCALAR_UNION
+    storage->desc.PaddingValue     = pad_value;
     storage->desc.DimensionCount   = static_cast<UINT>(padded_rank);
     storage->desc.StartPadding     = storage->start_pad.data();
     storage->desc.EndPadding       = storage->end_pad.data();
@@ -2903,7 +4022,7 @@ static std::optional<TranslatedOp> TranslateSlice(
 }
 
 // ---------------------------------------------------------------------------
-// Resize → DML_OPERATOR_RESAMPLE2
+// Resize → DML_OPERATOR_RESAMPLE3
 // Computes scales from input/output shapes and applies coordinate transform
 // pixel offsets following the ONNX spec.
 // ---------------------------------------------------------------------------
@@ -3071,8 +4190,12 @@ static std::optional<TranslatedOp> TranslateResize(
     auto in_tensor  = MakeTensorInfo(in_info->sizes, in_info->data_type);
     auto out_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
 
+    // Use DML_OPERATOR_RESAMPLE3 (the current Resample op, matching ORT's DmlOperatorResize).
+    // It is RESAMPLE2 plus a trailing `Antialiased` BOOL, set FALSE here since this translator
+    // handles the non-antialiased path. The DML op version an operator emits can affect the
+    // driver's metacommand heuristics, so stay on the current op rather than an older one.
     struct ResizeStorage {
-        DML_RESAMPLE2_OPERATOR_DESC desc{};
+        DML_RESAMPLE3_OPERATOR_DESC desc{};
         std::vector<float> scales;
         std::vector<float> input_offsets;
         std::vector<float> output_offsets;
@@ -3087,6 +4210,7 @@ static std::optional<TranslatedOp> TranslateResize(
     storage->desc.Scales            = storage->scales.data();
     storage->desc.InputPixelOffsets  = storage->input_offsets.data();
     storage->desc.OutputPixelOffsets = storage->output_offsets.data();
+    storage->desc.Antialiased        = FALSE;
 
     TranslatedOp result;
     result.input_tensors  = { in_tensor };
@@ -3096,7 +4220,7 @@ static std::optional<TranslatedOp> TranslateResize(
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
     result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_RESAMPLE2, &storage->desc };
+    result.op_desc = { DML_OPERATOR_RESAMPLE3, &storage->desc };
     result.fixup = [storage](TranslatedOp& self) {
         RebuildTensorDescPointers(self);
         storage->desc.InputTensor        = &self.input_tensor_descs[0];
@@ -3165,18 +4289,7 @@ static std::optional<TranslatedOp> TranslateLayerNorm(
         scale_tensor = MakeTensorInfo(PadToMinDims(scale_info->sizes, dim_count), scale_info->data_type);
     }
 
-    struct LNStorage {
-        DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC desc{};
-        std::vector<uint32_t> axes;
-    };
-    auto storage = std::make_shared<LNStorage>();
-    storage->axes = axes_vec;
-    storage->desc.Epsilon        = epsilon;
-    storage->desc.NormalizeVariance = TRUE;
-    storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
-    storage->desc.Axes           = storage->axes.data();
-    storage->desc.FusedActivation= nullptr;
-
+    // Input / output tensor setup is identical regardless of which MVN version we emit below.
     TranslatedOp result;
     if (has_bias) {
         auto* bias_info = LookupShape(value_shapes, inputs[2]);
@@ -3201,18 +4314,61 @@ static std::optional<TranslatedOp> TranslateLayerNorm(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1, &storage->desc };
 
     bool local_has_bias = has_bias;
-    result.fixup = [storage, local_has_bias](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        storage->desc.InputTensor  = &self.input_tensor_descs[0];
-        storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
-        storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
-        storage->desc.OutputTensor = &self.output_tensor_descs[0];
-        storage->desc.Axes         = storage->axes.data();
-    };
+
+    // DML op/version selection. SimplifiedLayerNormalization is RMS-norm: it must NOT
+    // subtract the mean (normalize by sqrt(mean(x^2)+eps) only). MVN1 ALWAYS subtracts the
+    // mean (NormalizeVariance has no "skip mean" toggle), so the simplified path must use
+    // MVN2 with UseMean=FALSE — matching ORT's DmlOperatorLayerNormalization. Non-simplified
+    // routes (LayerNormalization / MeanVarianceNormalization / InstanceNormalization) keep
+    // MVN1: mean subtraction is correct there, and it matches ORT for those operators.
+    if (simplified) {
+        struct LN2Storage {
+            DML_MEAN_VARIANCE_NORMALIZATION2_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes;
+        };
+        auto storage = std::make_shared<LN2Storage>();
+        storage->axes = axes_vec;
+        storage->desc.UseMean        = FALSE;   // RMS-norm: do not subtract the mean
+        storage->desc.UseVariance    = TRUE;    // divide by sqrt(mean(x^2)+eps)
+        storage->desc.Epsilon        = epsilon;
+        storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
+        storage->desc.Axes           = storage->axes.data();
+        storage->desc.FusedActivation= nullptr;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2, &storage->desc };
+        result.fixup = [storage, local_has_bias](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor  = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
+            storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor = &self.output_tensor_descs[0];
+            storage->desc.Axes         = storage->axes.data();
+        };
+    } else {
+        struct LNStorage {
+            DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes;
+        };
+        auto storage = std::make_shared<LNStorage>();
+        storage->axes = axes_vec;
+        storage->desc.Epsilon        = epsilon;
+        storage->desc.NormalizeVariance = TRUE;
+        storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
+        storage->desc.Axes           = storage->axes.data();
+        storage->desc.FusedActivation= nullptr;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1, &storage->desc };
+        result.fixup = [storage, local_has_bias](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor  = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
+            storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor = &self.output_tensor_descs[0];
+            storage->desc.Axes         = storage->axes.data();
+        };
+    }
     result.FixupPointers();
     return result;
 }
@@ -3399,11 +4555,35 @@ static std::optional<TranslatedOp> TranslateBatchNorm(
     OrtNodeAdapter adapter(node, ort_api);
     float epsilon = adapter.GetAttributeFloat("epsilon", 1e-5f);
 
-    auto x_tensor   = MakeTensorInfo(x_info->sizes, x_info->data_type);
-    auto out_tensor = MakeTensorInfo(x_info->sizes, x_info->data_type);
+    // DML BATCH_NORMALIZATION normalizes DML axis 1 (the NCHW channel), with the
+    // mean/var/scale/bias tensors placed at axis 1. The framework left-pads low-rank ONNX
+    // shapes to 4D BEFORE we see them (e.g. 2D [N,C] -> [1,1,N,C]), which moves the ONNX
+    // channel (axis 1) to a trailing axis. Using sizes[1] then reads a size-1 padding dim as
+    // the channel -> scale/mean collapse to a scalar and mean[0]/var[0] is applied to every
+    // element (wrong for 1D/2D/3D inputs; 4D needs no padding so it worked). Recover the true
+    // ONNX shape via original_rank and rebuild NCHW = [N, C, spatial_product, 1] so the
+    // channel is back at axis 1. Buffer layout is unchanged (row-major, channel-major order).
+    uint32_t orank = x_info->original_rank;
+    std::vector<uint32_t> x_dml;
+    uint32_t C;
+    if (orank >= 2 && orank < 4 && x_info->sizes.size() >= orank) {
+        std::vector<uint32_t> onnx(x_info->sizes.end() - orank, x_info->sizes.end());
+        uint32_t N = onnx[0];
+        C = onnx[1];
+        uint32_t S = 1;
+        for (size_t i = 2; i < onnx.size(); ++i) S *= onnx[i];
+        x_dml = { N, C, S, 1u };
+    } else {
+        // rank>=4 (or unknown): the ONNX channel is already at DML axis 1.
+        x_dml.assign(x_info->sizes.begin(), x_info->sizes.end());
+        C = x_info->sizes.size() > 1 ? x_info->sizes[1] : 1u;
+    }
+
+    auto x_tensor   = MakeTensorInfo(x_dml, x_info->data_type);
+    auto out_tensor = MakeTensorInfo(x_dml, x_info->data_type);
 
     uint32_t dim_count = static_cast<uint32_t>(x_tensor.sizes.size());
-    std::vector<uint32_t> c_shape = {x_info->sizes[1]};
+    std::vector<uint32_t> c_shape = {C};
     auto scale_tensor = MakeTensorInfoAtAxis(c_shape, scale_info->data_type, 1, dim_count);
     auto b_tensor     = MakeTensorInfoAtAxis(c_shape, b_info->data_type,     1, dim_count);
     auto mean_tensor  = MakeTensorInfoAtAxis(c_shape, mean_info->data_type,  1, dim_count);
@@ -3425,6 +4605,11 @@ static std::optional<TranslatedOp> TranslateBatchNorm(
     result.input_tensor_descs.resize(5);
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
+    // DML slots are [Input, Mean, Variance, Scale, Bias] but ONNX inputs are
+    // [X(0), scale(1), B(2), input_mean(3), input_var(4)]. Without this map the data
+    // wiring defaults to identity (Mean<-scale, Variance<-B, ...), producing garbage
+    // (e.g. batch-norm const value 104605.46875). Map each DML slot to its ONNX input.
+    result.input_name_reorder = { 0, 3, 4, 1, 2 };
     result.desc_storage = storage;
     result.op_desc = { DML_OPERATOR_BATCH_NORMALIZATION, &storage->desc };
     result.fixup = [storage](TranslatedOp& self) {
@@ -3980,6 +5165,51 @@ static std::optional<TranslatedOp> TranslateClip(
     return result;
 }
 
+// Integer Relu = Clip to [0, type-max]. DML_OPERATOR_ACTIVATION_RELU is float-only, so integer
+// Relu (e.g. WebNN relu on int64) must route through the integer-capable CLIP op instead.
+static std::optional<TranslatedOp> TranslateReluInt(
+    const OrtApi& ort_api,
+    const NodeView& node,
+    const std::unordered_map<std::string, DmlTensorInfo>& value_shapes,
+    const std::unordered_map<std::string, const OrtValue*>&) {
+    auto inputs  = GetInputNames(ort_api, node);
+    auto outputs = GetOutputNames(ort_api, node);
+    if (inputs.empty() || outputs.empty()) return std::nullopt;
+    auto* in_info = LookupShape(value_shapes, inputs[0]);
+    if (!in_info) return std::nullopt;
+    auto t = MakeTensorInfo(in_info->sizes, in_info->data_type);
+    DML_SCALAR_UNION mn{}, mx{};
+    switch (in_info->data_type) {
+    case DML_TENSOR_DATA_TYPE_INT8:  mn.Int8  = 0; mx.Int8  = INT8_MAX;  break;
+    case DML_TENSOR_DATA_TYPE_INT16: mn.Int16 = 0; mx.Int16 = INT16_MAX; break;
+    case DML_TENSOR_DATA_TYPE_INT32: mn.Int32 = 0; mx.Int32 = INT32_MAX; break;
+    case DML_TENSOR_DATA_TYPE_INT64: mn.Int64 = 0; mx.Int64 = INT64_MAX; break;
+    default: return std::nullopt;
+    }
+    struct S { DML_ELEMENT_WISE_CLIP1_OPERATOR_DESC desc{}; };
+    auto storage = std::make_shared<S>();
+    storage->desc.ScaleBias      = nullptr;
+    storage->desc.MinMaxDataType = in_info->data_type;
+    storage->desc.Min            = mn;
+    storage->desc.Max            = mx;
+    TranslatedOp result;
+    result.input_tensors  = { t };
+    result.output_tensors = { t };
+    result.input_buffer_descs  = { t.ToBufferDesc() };
+    result.input_tensor_descs.resize(1);
+    result.output_buffer_descs = { t.ToBufferDesc() };
+    result.output_tensor_descs.resize(1);
+    result.desc_storage = storage;
+    result.op_desc = { DML_OPERATOR_ELEMENT_WISE_CLIP1, &storage->desc };
+    result.fixup = [storage](TranslatedOp& self) {
+        RebuildTensorDescPointers(self);
+        storage->desc.InputTensor  = &self.input_tensor_descs[0];
+        storage->desc.OutputTensor = &self.output_tensor_descs[0];
+    };
+    result.FixupPointers();
+    return result;
+}
+
 static std::optional<TranslatedOp> TranslateQuantizeLinear(
     const OrtApi& ort_api,
     const NodeView& node,
@@ -4003,23 +5233,50 @@ static std::optional<TranslatedOp> TranslateQuantizeLinear(
     }
 
     auto x_tensor     = MakeTensorInfo(x_info->sizes, x_info->data_type);
-    auto scale_tensor = MakeTensorInfo(scale_info->sizes, scale_info->data_type);
     auto out_tensor   = MakeTensorInfo(x_info->sizes, out_dtype);
 
-    // DML_QUANTIZE_OPERATOR_DESC uses a QuantizationTensors array: [scale] or [scale, zero_point]
-    struct QLStorage {
-        DML_QUANTIZE_OPERATOR_DESC desc{};
-        std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+    // ONNX QuantizeLinear's `axis` says which input dimension a per-axis (1D) scale/zeroPoint
+    // applies to. DML broadcasts the quantization tensors by shape, so a 1D scale must be placed
+    // at the quant axis — MakeTensorInfo left-pads it to the LAST axis, which is only correct when
+    // axis == last dim (hence axis=1/2 failed, axis=3 worked). Scalar and blocked (multi-dim) scales
+    // broadcast correctly as-is.
+    OrtNodeAdapter qadapter(node, ort_api);
+    int64_t q_axis = qadapter.GetAttributeInt("axis", 1);
+    int64_t q_block = qadapter.GetAttributeInt("block_size", 0);
+    uint32_t q_padded_rank = static_cast<uint32_t>(x_tensor.sizes.size());
+    uint32_t q_orig_rank = x_info->original_rank ? x_info->original_rank : q_padded_rank;
+    int64_t q_norm_axis = q_axis < 0 ? q_axis + static_cast<int64_t>(q_orig_rank) : q_axis;
+    uint32_t q_padded_axis = (q_norm_axis >= 0 && static_cast<uint32_t>(q_norm_axis) < q_orig_rank)
+        ? static_cast<uint32_t>(q_norm_axis) + (q_padded_rank - q_orig_rank) : 1u;
+    auto make_quant_param = [&](const DmlTensorInfo* info) -> DmlTensorInfo {
+        uint32_t total = 1; for (auto s : info->sizes) total *= s;
+        bool per_axis = (info->original_rank <= 1) && (total > 1) && (q_block == 0);
+        if (per_axis)
+            return MakeTensorInfoAtAxis({total}, info->data_type, q_padded_axis, q_padded_rank);
+        return MakeTensorInfo(info->sizes, info->data_type);
     };
-    auto storage = std::make_shared<QLStorage>();
-    storage->desc.QuantizationType = has_zp
-        ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
-        : DML_QUANTIZATION_TYPE_SCALE;
+    auto scale_tensor = make_quant_param(scale_info);
 
+    // DML's quantized-Conv/MatMul metacommand fusion only pattern-matches the legacy
+    // DML_OPERATOR_ELEMENT_WISE_QUANTIZE_LINEAR around a Conv, not the newer
+    // DML_OPERATOR_QUANTIZE; emitting the new op disables the hardware metacommand for
+    // adjacent convs. Prefer the legacy op for per-tensor/per-axis quantization
+    // (block_size == 0, the only quantization the ELEMENT_WISE op represents); use the
+    // newer op only for block (multi-dim) quantization, which the legacy op can't express.
+    const bool use_legacy = (q_block == 0);
+
+    // Scale/ZeroPoint shape convention differs between the two DML ops: the legacy
+    // ELEMENT_WISE_(DE)QUANTIZE_LINEAR needs them broadcast to the input shape (see
+    // BroadcastQuantParamToInput), the newer DML_OPERATOR_QUANTIZE takes the compact scale
+    // as-is. Convert only for the legacy op.
+    if (use_legacy) scale_tensor = BroadcastQuantParamToInput(scale_tensor, x_tensor.sizes);
+
+    // Input / output tensor setup is identical regardless of which DML op we emit below.
     TranslatedOp result;
     if (has_zp) {
         auto* zp_info = LookupShape(value_shapes, inputs[2]);
-        auto zp_tensor = MakeTensorInfo(zp_info->sizes, zp_info->data_type);
+        auto zp_tensor = make_quant_param(zp_info);
+        if (use_legacy) zp_tensor = BroadcastQuantParamToInput(zp_tensor, x_tensor.sizes);
         result.input_tensors  = { x_tensor, scale_tensor, zp_tensor };
         result.input_buffer_descs = { x_tensor.ToBufferDesc(), scale_tensor.ToBufferDesc(), zp_tensor.ToBufferDesc() };
         result.input_tensor_descs.resize(3);
@@ -4031,21 +5288,45 @@ static std::optional<TranslatedOp> TranslateQuantizeLinear(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_QUANTIZE, &storage->desc };
 
     bool local_has_zp = has_zp;
-    result.fixup = [storage, local_has_zp](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        // Rebuild QuantizationTensors array from input slots 1 (scale) and optionally 2 (zp).
-        storage->quant_tensor_descs.clear();
-        storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
-        if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
-        storage->desc.InputTensor           = &self.input_tensor_descs[0];
-        storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
-        storage->desc.QuantizationTensors   = storage->quant_tensor_descs.data();
-        storage->desc.OutputTensor          = &self.output_tensor_descs[0];
-    };
+
+    if (use_legacy) {
+        struct QLLegacyStorage { DML_ELEMENT_WISE_QUANTIZE_LINEAR_OPERATOR_DESC desc{}; };
+        auto storage = std::make_shared<QLLegacyStorage>();
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_QUANTIZE_LINEAR, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor     = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor     = &self.input_tensor_descs[1];
+            storage->desc.ZeroPointTensor = local_has_zp ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor    = &self.output_tensor_descs[0];
+        };
+    } else {
+        // DML_QUANTIZE_OPERATOR_DESC uses a QuantizationTensors array: [scale] or [scale, zero_point]
+        struct QLStorage {
+            DML_QUANTIZE_OPERATOR_DESC desc{};
+            std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+        };
+        auto storage = std::make_shared<QLStorage>();
+        storage->desc.QuantizationType = has_zp
+            ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
+            : DML_QUANTIZATION_TYPE_SCALE;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_QUANTIZE, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            // Rebuild QuantizationTensors array from input slots 1 (scale) and optionally 2 (zp).
+            storage->quant_tensor_descs.clear();
+            storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
+            if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
+            storage->desc.InputTensor           = &self.input_tensor_descs[0];
+            storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
+            storage->desc.QuantizationTensors   = storage->quant_tensor_descs.data();
+            storage->desc.OutputTensor          = &self.output_tensor_descs[0];
+        };
+    }
     result.FixupPointers();
     return result;
 }
@@ -4067,22 +5348,42 @@ static std::optional<TranslatedOp> TranslateDequantizeLinear(
 
     // Output shape = input shape. Output dtype = scale dtype (float32 or float16).
     auto x_tensor     = MakeTensorInfo(x_info->sizes, x_info->data_type);
-    auto scale_tensor = MakeTensorInfo(scale_info->sizes, scale_info->data_type);
     auto out_tensor   = MakeTensorInfo(x_info->sizes, scale_info->data_type);
 
-    struct DQLStorage {
-        DML_DEQUANTIZE_OPERATOR_DESC desc{};
-        std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+    // Place a per-axis (1D) scale/zeroPoint at the ONNX `axis` (see TranslateQuantizeLinear).
+    OrtNodeAdapter dqadapter(node, ort_api);
+    int64_t dq_axis = dqadapter.GetAttributeInt("axis", 1);
+    int64_t dq_block = dqadapter.GetAttributeInt("block_size", 0);
+    uint32_t dq_padded_rank = static_cast<uint32_t>(x_tensor.sizes.size());
+    uint32_t dq_orig_rank = x_info->original_rank ? x_info->original_rank : dq_padded_rank;
+    int64_t dq_norm_axis = dq_axis < 0 ? dq_axis + static_cast<int64_t>(dq_orig_rank) : dq_axis;
+    uint32_t dq_padded_axis = (dq_norm_axis >= 0 && static_cast<uint32_t>(dq_norm_axis) < dq_orig_rank)
+        ? static_cast<uint32_t>(dq_norm_axis) + (dq_padded_rank - dq_orig_rank) : 1u;
+    auto make_quant_param = [&](const DmlTensorInfo* info) -> DmlTensorInfo {
+        uint32_t total = 1; for (auto s : info->sizes) total *= s;
+        bool per_axis = (info->original_rank <= 1) && (total > 1) && (dq_block == 0);
+        if (per_axis)
+            return MakeTensorInfoAtAxis({total}, info->data_type, dq_padded_axis, dq_padded_rank);
+        return MakeTensorInfo(info->sizes, info->data_type);
     };
-    auto storage = std::make_shared<DQLStorage>();
-    storage->desc.QuantizationType = has_zp
-        ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
-        : DML_QUANTIZATION_TYPE_SCALE;
+    auto scale_tensor = make_quant_param(scale_info);
 
+    // Prefer the legacy DML_OPERATOR_ELEMENT_WISE_DEQUANTIZE_LINEAR for per-tensor/per-axis
+    // quantization so DML's quantized-Conv/MatMul metacommand fusion matches (see
+    // TranslateQuantizeLinear); use the newer DML_OPERATOR_DEQUANTIZE only for block
+    // (multi-dim) quantization, which the legacy op cannot represent.
+    const bool use_legacy = (dq_block == 0);
+
+    // Legacy op requires Scale/ZeroPoint broadcast to the input shape; the newer op takes
+    // the compact scale as-is. See BroadcastQuantParamToInput / TranslateQuantizeLinear.
+    if (use_legacy) scale_tensor = BroadcastQuantParamToInput(scale_tensor, x_tensor.sizes);
+
+    // Input / output tensor setup is identical regardless of which DML op we emit below.
     TranslatedOp result;
     if (has_zp) {
         auto* zp_info = LookupShape(value_shapes, inputs[2]);
-        auto zp_tensor = MakeTensorInfo(zp_info->sizes, zp_info->data_type);
+        auto zp_tensor = make_quant_param(zp_info);
+        if (use_legacy) zp_tensor = BroadcastQuantParamToInput(zp_tensor, x_tensor.sizes);
         result.input_tensors  = { x_tensor, scale_tensor, zp_tensor };
         result.input_buffer_descs = { x_tensor.ToBufferDesc(), scale_tensor.ToBufferDesc(), zp_tensor.ToBufferDesc() };
         result.input_tensor_descs.resize(3);
@@ -4094,20 +5395,43 @@ static std::optional<TranslatedOp> TranslateDequantizeLinear(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_DEQUANTIZE, &storage->desc };
 
     bool local_has_zp = has_zp;
-    result.fixup = [storage, local_has_zp](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        storage->quant_tensor_descs.clear();
-        storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
-        if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
-        storage->desc.InputTensor             = &self.input_tensor_descs[0];
-        storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
-        storage->desc.QuantizationTensors     = storage->quant_tensor_descs.data();
-        storage->desc.OutputTensor            = &self.output_tensor_descs[0];
-    };
+
+    if (use_legacy) {
+        struct DQLLegacyStorage { DML_ELEMENT_WISE_DEQUANTIZE_LINEAR_OPERATOR_DESC desc{}; };
+        auto storage = std::make_shared<DQLLegacyStorage>();
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_DEQUANTIZE_LINEAR, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor     = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor     = &self.input_tensor_descs[1];
+            storage->desc.ZeroPointTensor = local_has_zp ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor    = &self.output_tensor_descs[0];
+        };
+    } else {
+        struct DQLStorage {
+            DML_DEQUANTIZE_OPERATOR_DESC desc{};
+            std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+        };
+        auto storage = std::make_shared<DQLStorage>();
+        storage->desc.QuantizationType = has_zp
+            ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
+            : DML_QUANTIZATION_TYPE_SCALE;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_DEQUANTIZE, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->quant_tensor_descs.clear();
+            storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
+            if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
+            storage->desc.InputTensor             = &self.input_tensor_descs[0];
+            storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
+            storage->desc.QuantizationTensors     = storage->quant_tensor_descs.data();
+            storage->desc.OutputTensor            = &self.output_tensor_descs[0];
+        };
+    }
     result.FixupPointers();
     return result;
 }
@@ -5138,7 +6462,16 @@ static std::optional<TranslatedOp> TranslateTrilu(
         }
     }
 
-    auto t_info = MakeTensorInfo(in_info->sizes, in_info->data_type);
+    // DML_OPERATOR_DIAGONAL_MATRIX1 is 4D-max. Trilu masks the last two dims (the matrix); the
+    // leading dims are batch. For rank > 4 collapse the batch dims (contiguous — single tensor, no
+    // broadcast) into one so the op fits 4D. Buffer layout is unchanged.
+    auto in_sizes = in_info->sizes;
+    if (in_sizes.size() > 4) {
+        uint32_t batch = 1;
+        for (size_t i = 0; i + 2 < in_sizes.size(); ++i) batch *= in_sizes[i];
+        in_sizes = { batch, in_sizes[in_sizes.size() - 2], in_sizes[in_sizes.size() - 1] };
+    }
+    auto t_info = MakeTensorInfo(in_sizes, in_info->data_type);
 
     struct Storage {
         DML_DIAGONAL_MATRIX1_OPERATOR_DESC desc{};
@@ -8642,12 +9975,13 @@ static std::optional<TranslatedOp> TranslateLpPool(
     uint32_t spatial = static_cast<uint32_t>(in_sizes.size()) - 2;
     if (spatial < 1) spatial = 1;
 
-    std::vector<uint32_t> window_size, strides, start_pad, end_pad;
+    std::vector<uint32_t> window_size, strides, start_pad, end_pad, dilations;
     if (global) {
         for (uint32_t i = 0; i < spatial; ++i) window_size.push_back(in_sizes[2 + i]);
         strides.assign(spatial, 1u);
         start_pad.assign(spatial, 0u);
         end_pad.assign(spatial, 0u);
+        dilations.assign(spatial, 1u);
     } else {
         auto ks = adapter.GetAttributeInts("kernel_shape");
         for (int64_t v : ks) window_size.push_back(static_cast<uint32_t>(v));
@@ -8663,6 +9997,11 @@ static std::optional<TranslatedOp> TranslateLpPool(
             start_pad.assign(spatial, 0u);
             end_pad.assign(spatial, 0u);
         }
+        // Honor the dilations attribute (WebNN l2Pool2d / ONNX LpPool opset-18) instead of
+        // hardcoding 1 — otherwise dilated windows pool the wrong elements (wrong result).
+        auto di = adapter.GetAttributeInts("dilations");
+        for (int64_t v : di) dilations.push_back(static_cast<uint32_t>(v));
+        while (dilations.size() < spatial) dilations.push_back(1u);
     }
 
     auto* out_edge = LookupShape(value_shapes, outputs[0]);
@@ -8674,23 +10013,112 @@ static std::optional<TranslatedOp> TranslateLpPool(
             out_sizes[2 + d] = (in_sizes[2 + d] + start_pad[d] + end_pad[d] - window_size[d]) / strides[d] + 1;
     }
 
+    // fp16 overflow guard: Lp/L2 pooling sums p-th powers; in fp16 the accumulator
+    // overflows to Inf for larger inputs (e.g. the WebNN l2Pool2d padding cases).
+    // Compute in fp32 via a Cast(fp16->fp32) -> LpPool1(fp32) -> Cast(fp32->fp16) graph.
+    if (in_info->data_type == DML_TENSOR_DATA_TYPE_FLOAT16) {
+        DmlTensorInfo t16_in  = MakeTensorInfo(in_sizes,  DML_TENSOR_DATA_TYPE_FLOAT16);
+        DmlTensorInfo t32_in  = MakeTensorInfo(in_sizes,  DML_TENSOR_DATA_TYPE_FLOAT32);
+        DmlTensorInfo t32_out = MakeTensorInfo(out_sizes, DML_TENSOR_DATA_TYPE_FLOAT32);
+        DmlTensorInfo t16_out = MakeTensorInfo(out_sizes, DML_TENSOR_DATA_TYPE_FLOAT16);
+
+        // Primary: Cast fp16 -> fp32 (input shape)
+        auto cast_in = std::make_shared<DML_CAST_OPERATOR_DESC>();
+        TranslatedOp result;
+        result.input_tensors  = { t16_in };
+        result.output_tensors = { t32_in };
+        result.input_buffer_descs  = { t16_in.ToBufferDesc() };
+        result.input_tensor_descs.resize(1);
+        result.output_buffer_descs = { t32_in.ToBufferDesc() };
+        result.output_tensor_descs.resize(1);
+        result.desc_storage = cast_in;
+        result.op_desc = { DML_OPERATOR_CAST, cast_in.get() };
+        result.fixup = [cast_in](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            cast_in->InputTensor  = &self.input_tensor_descs[0];
+            cast_in->OutputTensor = &self.output_tensor_descs[0];
+        };
+        result.FixupPointers();
+
+        // Sub 0: LP_POOLING1 in fp32 (in_sizes -> out_sizes)
+        struct LpPoolStorageHP {
+            DML_LP_POOLING1_OPERATOR_DESC desc{};
+            std::vector<uint32_t> window_size, strides, start_pad, end_pad, dilations;
+        };
+        auto hp = std::make_shared<LpPoolStorageHP>();
+        hp->window_size = window_size; hp->strides = strides;
+        hp->start_pad = start_pad; hp->end_pad = end_pad; hp->dilations = dilations;
+        hp->desc.DimensionCount = spatial;
+        hp->desc.WindowSize   = hp->window_size.data();
+        hp->desc.Strides      = hp->strides.data();
+        hp->desc.StartPadding = hp->start_pad.data();
+        hp->desc.EndPadding   = hp->end_pad.data();
+        hp->desc.Dilations    = hp->dilations.data();
+        hp->desc.P            = static_cast<UINT>(p_val);
+        SubNode op_node;
+        op_node.input_tensors  = { t32_in };
+        op_node.output_tensors = { t32_out };
+        op_node.input_buffer_descs  = { t32_in.ToBufferDesc() };
+        op_node.input_tensor_descs.resize(1);
+        op_node.output_buffer_descs = { t32_out.ToBufferDesc() };
+        op_node.output_tensor_descs.resize(1);
+        op_node.desc_storage = hp;
+        op_node.op_desc = { DML_OPERATOR_LP_POOLING1, &hp->desc };
+        op_node.input_from = { {-1, 0} };
+        op_node.fixup = [hp](SubNode& self) {
+            RebuildSubNodePointers(self);
+            hp->desc.InputTensor  = &self.input_tensor_descs[0];
+            hp->desc.OutputTensor = &self.output_tensor_descs[0];
+            hp->desc.WindowSize   = hp->window_size.data();
+            hp->desc.Strides      = hp->strides.data();
+            hp->desc.StartPadding = hp->start_pad.data();
+            hp->desc.EndPadding   = hp->end_pad.data();
+            hp->desc.Dilations    = hp->dilations.data();
+        };
+        op_node.FixupPointers();
+
+        // Sub 1: Cast fp32 -> fp16 (output shape)
+        auto cast_out = std::make_shared<DML_CAST_OPERATOR_DESC>();
+        SubNode cast_node;
+        cast_node.input_tensors  = { t32_out };
+        cast_node.output_tensors = { t16_out };
+        cast_node.input_buffer_descs  = { t32_out.ToBufferDesc() };
+        cast_node.input_tensor_descs.resize(1);
+        cast_node.output_buffer_descs = { t16_out.ToBufferDesc() };
+        cast_node.output_tensor_descs.resize(1);
+        cast_node.desc_storage = cast_out;
+        cast_node.op_desc = { DML_OPERATOR_CAST, cast_out.get() };
+        cast_node.input_from = { {0, 0} };
+        cast_node.fixup = [cast_out](SubNode& self) {
+            RebuildSubNodePointers(self);
+            cast_out->InputTensor  = &self.input_tensor_descs[0];
+            cast_out->OutputTensor = &self.output_tensor_descs[0];
+        };
+        cast_node.FixupPointers();
+
+        result.sub_nodes = { std::move(op_node), std::move(cast_node) };
+        return result;
+    }
+
     auto in_tensor  = MakeTensorInfo(in_sizes,  in_info->data_type);
     auto out_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
 
     struct LpPoolStorage {
-        DML_LP_POOLING_OPERATOR_DESC desc{};
-        std::vector<uint32_t> window_size, strides, start_pad, end_pad;
+        DML_LP_POOLING1_OPERATOR_DESC desc{};
+        std::vector<uint32_t> window_size, strides, start_pad, end_pad, dilations;
     };
     auto storage = std::make_shared<LpPoolStorage>();
     storage->window_size = window_size;
     storage->strides     = strides;
     storage->start_pad   = start_pad;
     storage->end_pad     = end_pad;
+    storage->dilations   = dilations;
     storage->desc.DimensionCount = spatial;
     storage->desc.WindowSize     = storage->window_size.data();
     storage->desc.Strides        = storage->strides.data();
     storage->desc.StartPadding   = storage->start_pad.data();
     storage->desc.EndPadding     = storage->end_pad.data();
+    storage->desc.Dilations      = storage->dilations.data();
     storage->desc.P              = static_cast<UINT>(p_val);
 
     TranslatedOp result;
@@ -8701,7 +10129,7 @@ static std::optional<TranslatedOp> TranslateLpPool(
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
     result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_LP_POOLING, &storage->desc };
+    result.op_desc = { DML_OPERATOR_LP_POOLING1, &storage->desc };
     result.fixup = [storage](TranslatedOp& self) {
         RebuildTensorDescPointers(self);
         storage->desc.InputTensor  = &self.input_tensor_descs[0];
@@ -8710,6 +10138,7 @@ static std::optional<TranslatedOp> TranslateLpPool(
         storage->desc.Strides      = storage->strides.data();
         storage->desc.StartPadding = storage->start_pad.data();
         storage->desc.EndPadding   = storage->end_pad.data();
+        storage->desc.Dilations    = storage->dilations.data();
     };
     result.FixupPointers();
     return result;
@@ -10106,6 +11535,258 @@ static std::optional<TranslatedOp> TranslateQLinearConcat(
 }
 
 // ---------------------------------------------------------------------------
+// LSTM → DML_OPERATOR_LSTM
+// ORT ref: DmlExecutionProvider/Operators/DmlOperatorRecurrentNeuralNetwork.cc
+//          (class DmlOperatorLongShortTermUnit).
+//
+// WebNN's ORT backend (Chromium services/webnn/ort/graph_builder_ort.cc,
+// AddLstmOperation) lowers BOTH `lstm` and `lstmCell` to a single ONNX LSTM node
+// (lstmCell == LSTM with seq_length==1). ONNX input order:
+//   0 X, 1 W, 2 R, 3 B(opt), 4 sequence_lens(opt, WebNN always ""),
+//   5 initial_h(opt), 6 initial_c(opt), 7 P/peephole(opt).
+// DML input slots follow the DML_LSTM_OPERATOR_DESC field order:
+//   0 Input, 1 Weight, 2 Recurrence, 3 Bias, 4 HiddenInit, 5 CellMemInit,
+//   6 SequenceLengths, 7 Peephole. input_name_reorder + dml_input_slot_indices
+//   carry the ONNX→DML permutation and skip absent optionals.
+// ONNX outputs (order matches DML output slots): 0 Y(full seq, opt), 1 Y_h, 2 Y_c.
+//   All three DML outputs are ALWAYS materialized so the DML output count is a
+//   fixed 3 and slot indices stay 0/1/2; an unrequested ONNX output simply gets
+//   no graph-output edge (DML permits dangling node outputs).
+// Value-shapes are 4D leading-1 padded, which coincides with the exact DML tensor
+// shapes (X→[1,seq,batch,in], B→[1,1,dir,8h], h0→[1,dir,batch,hid], …), so inputs
+// are copied straight through.
+// ---------------------------------------------------------------------------
+
+union LstmActivationUnion {
+    DML_ACTIVATION_SIGMOID_OPERATOR_DESC           sigmoid;
+    DML_ACTIVATION_TANH_OPERATOR_DESC              tanh_desc;
+    DML_ACTIVATION_RELU_OPERATOR_DESC              relu;
+    DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC        leaky_relu;
+    DML_ACTIVATION_THRESHOLDED_RELU_OPERATOR_DESC  thresholded_relu;
+    DML_ACTIVATION_ELU_OPERATOR_DESC               elu;
+    DML_ACTIVATION_SCALED_TANH_OPERATOR_DESC       scaled_tanh;
+    DML_ACTIVATION_HARD_SIGMOID_OPERATOR_DESC      hard_sigmoid;
+    DML_ACTIVATION_SOFTSIGN_OPERATOR_DESC          softsign;
+    DML_ACTIVATION_SOFTPLUS_OPERATOR_DESC          softplus;
+    DML_ACTIVATION_LINEAR_OPERATOR_DESC            linear;  // Affine
+};
+
+struct LstmStorage {
+    DML_LSTM_OPERATOR_DESC            desc{};
+    std::vector<LstmActivationUnion>  act_unions;
+    std::vector<DML_OPERATOR_DESC>    act_descs;
+};
+
+static inline bool LstmNameEquals(const std::string& a, const char* b) {
+    size_t n = std::strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i]))
+            return false;
+    return true;
+}
+
+static std::optional<TranslatedOp> TranslateLstm(
+    const OrtApi& ort_api,
+    const NodeView& node,
+    const std::unordered_map<std::string, DmlTensorInfo>& value_shapes,
+    const std::unordered_map<std::string, const OrtValue*>&) {
+    auto inputs  = GetInputNames(ort_api, node);
+    auto outputs = GetOutputNames(ort_api, node);
+    if (inputs.size() < 3 || outputs.empty()) return std::nullopt;
+
+    OrtNodeAdapter adapter(node, ort_api);
+
+    // layout=1 (batchwise) is unsupported (DML and the ORT CPU LSTM don't support
+    // it either). WebNN always emits the default layout=0.
+    if (adapter.GetAttributeInt("layout", 0) != 0) return std::nullopt;
+
+    const DmlTensorInfo* x_info = LookupShape(value_shapes, inputs[0]);
+    const DmlTensorInfo* r_info = LookupShape(value_shapes, inputs[2]);
+    if (!x_info || !r_info) return std::nullopt;
+    if (x_info->sizes.size() < 3 || r_info->sizes.size() < 1) return std::nullopt;
+    DML_TENSOR_DATA_TYPE dtype = x_info->data_type;
+
+    // Direction / num_directions.
+    std::string dir_s = adapter.GetAttributeString("direction", "forward");
+    DML_RECURRENT_NETWORK_DIRECTION direction = DML_RECURRENT_NETWORK_DIRECTION_FORWARD;
+    uint32_t num_directions = 1;
+    if (LstmNameEquals(dir_s, "reverse")) {
+        direction = DML_RECURRENT_NETWORK_DIRECTION_BACKWARD;
+    } else if (LstmNameEquals(dir_s, "bidirectional")) {
+        direction = DML_RECURRENT_NETWORK_DIRECTION_BIDIRECTIONAL;
+        num_directions = 2;
+    }
+
+    // Dims from the 4D leading-1-padded value shapes:
+    //   X=[1,seq,batch,in]; R=[1,dir,4*hid,hid].
+    auto fromEnd = [](const std::vector<uint32_t>& v, size_t k) { return v[v.size() - k]; };
+    uint32_t input_size  = fromEnd(x_info->sizes, 1);
+    (void)input_size;
+    uint32_t batch_size  = fromEnd(x_info->sizes, 2);
+    uint32_t seq_length  = fromEnd(x_info->sizes, 3);
+    uint32_t hidden_size = static_cast<uint32_t>(adapter.GetAttributeInt(
+        "hidden_size", static_cast<int64_t>(fromEnd(r_info->sizes, 1))));
+
+    // --- Activations: 3 per direction (f gate, g cell, h out). ---
+    std::vector<std::string> acts = adapter.GetAttributeStrings("activations");
+    uint32_t needed = 3u * num_directions;
+    if (acts.empty()) {
+        const char* def[3] = {"Sigmoid", "Tanh", "Tanh"};
+        for (uint32_t d = 0; d < num_directions; ++d)
+            for (uint32_t k = 0; k < 3; ++k) acts.push_back(def[k]);
+    } else if (acts.size() == 3 && num_directions == 2) {
+        acts.push_back(acts[0]); acts.push_back(acts[1]); acts.push_back(acts[2]);
+    }
+    if (acts.size() < needed) acts.resize(needed, "Tanh");
+
+    std::vector<float> alphas = adapter.GetAttributeFloats("activation_alpha");
+    std::vector<float> betas  = adapter.GetAttributeFloats("activation_beta");
+    size_t ca = 0, cb = 0;
+    auto nextAlpha = [&](float def) { return ca < alphas.size() ? alphas[ca++] : def; };
+    auto nextBeta  = [&](float def) { return cb < betas.size()  ? betas[cb++]  : def; };
+
+    auto storage = std::make_shared<LstmStorage>();
+    storage->act_unions.assign(needed, LstmActivationUnion{});
+    storage->act_descs.assign(needed, DML_OPERATOR_DESC{});
+    for (uint32_t i = 0; i < needed; ++i) {
+        const std::string& a = acts[i];
+        LstmActivationUnion& u = storage->act_unions[i];
+        DML_OPERATOR_DESC& d = storage->act_descs[i];
+        if (LstmNameEquals(a, "Sigmoid")) {
+            u.sigmoid = {}; d = { DML_OPERATOR_ACTIVATION_SIGMOID, &u.sigmoid };
+        } else if (LstmNameEquals(a, "Tanh")) {
+            u.tanh_desc = {}; d = { DML_OPERATOR_ACTIVATION_TANH, &u.tanh_desc };
+        } else if (LstmNameEquals(a, "Relu")) {
+            u.relu = {}; d = { DML_OPERATOR_ACTIVATION_RELU, &u.relu };
+        } else if (LstmNameEquals(a, "LeakyRelu")) {
+            u.leaky_relu = {}; u.leaky_relu.Alpha = nextAlpha(0.01f);
+            d = { DML_OPERATOR_ACTIVATION_LEAKY_RELU, &u.leaky_relu };
+        } else if (LstmNameEquals(a, "ThresholdedRelu")) {
+            u.thresholded_relu = {}; u.thresholded_relu.Alpha = nextAlpha(1.0f);
+            d = { DML_OPERATOR_ACTIVATION_THRESHOLDED_RELU, &u.thresholded_relu };
+        } else if (LstmNameEquals(a, "Elu")) {
+            u.elu = {}; u.elu.Alpha = nextAlpha(1.0f);
+            d = { DML_OPERATOR_ACTIVATION_ELU, &u.elu };
+        } else if (LstmNameEquals(a, "ScaledTanh")) {
+            u.scaled_tanh = {}; u.scaled_tanh.Alpha = nextAlpha(1.0f); u.scaled_tanh.Beta = nextBeta(1.0f);
+            d = { DML_OPERATOR_ACTIVATION_SCALED_TANH, &u.scaled_tanh };
+        } else if (LstmNameEquals(a, "HardSigmoid")) {
+            u.hard_sigmoid = {}; u.hard_sigmoid.Alpha = nextAlpha(0.2f); u.hard_sigmoid.Beta = nextBeta(0.5f);
+            d = { DML_OPERATOR_ACTIVATION_HARD_SIGMOID, &u.hard_sigmoid };
+        } else if (LstmNameEquals(a, "Softsign")) {
+            u.softsign = {}; d = { DML_OPERATOR_ACTIVATION_SOFTSIGN, &u.softsign };
+        } else if (LstmNameEquals(a, "Softplus")) {
+            u.softplus = {}; d = { DML_OPERATOR_ACTIVATION_SOFTPLUS, &u.softplus };
+        } else if (LstmNameEquals(a, "Affine")) {
+            u.linear = {}; u.linear.Alpha = nextAlpha(1.0f); u.linear.Beta = nextBeta(0.0f);
+            d = { DML_OPERATOR_ACTIVATION_LINEAR, &u.linear };
+        } else {
+            return std::nullopt;  // unknown activation → decline cleanly
+        }
+    }
+
+    // --- clip / input_forget (WebNN sets neither) ---
+    float clip_sentinel = adapter.GetAttributeFloat("clip", std::numeric_limits<float>::quiet_NaN());
+    bool use_clip = !std::isnan(clip_sentinel);
+    float clip = use_clip ? clip_sentinel : 0.0f;
+    bool couple = adapter.GetAttributeInt("input_forget", 0) != 0;
+
+    // --- Inputs in DML slot order (0..7), present-only. ---
+    struct SlotMap { int dml_slot; int onnx_idx; };
+    const SlotMap slotmap[8] = {
+        {0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 5}, {5, 6}, {6, 4}, {7, 7},
+    };
+
+    TranslatedOp result;
+    std::array<int, 8> packed_of_slot;
+    packed_of_slot.fill(-1);
+
+    for (const auto& sm : slotmap) {
+        if (sm.onnx_idx >= static_cast<int>(inputs.size())) continue;
+        const std::string& nm = inputs[sm.onnx_idx];
+        if (nm.empty()) continue;
+        const DmlTensorInfo* info = LookupShape(value_shapes, nm);
+        if (!info) {
+            if (sm.dml_slot <= 2) return std::nullopt;  // X/W/R mandatory
+            continue;
+        }
+        DmlTensorInfo t = *info;
+        if (sm.dml_slot == 6 && t.data_type != DML_TENSOR_DATA_TYPE_UINT32)
+            t.data_type = DML_TENSOR_DATA_TYPE_UINT32;  // DML requires unsigned seq lens
+        packed_of_slot[sm.dml_slot] = static_cast<int>(result.input_tensors.size());
+        result.input_tensors.push_back(t);
+        result.input_buffer_descs.push_back(t.ToBufferDesc());
+        result.input_name_reorder.push_back(static_cast<size_t>(sm.onnx_idx));
+        result.dml_input_slot_indices.push_back(static_cast<size_t>(sm.dml_slot));
+    }
+    if (packed_of_slot[0] < 0 || packed_of_slot[1] < 0 || packed_of_slot[2] < 0)
+        return std::nullopt;  // X/W/R all required
+    result.input_tensor_descs.resize(result.input_tensors.size());
+
+    // --- Outputs ---
+    // ONNX LSTM declares 3 outputs in a fixed order: 0 Y(full seq), 1 Y_h, 2 Y_c.
+    // Whether each is REQUESTED is per the (non-empty) output name. We keep
+    // output_tensors DENSE (size 3, indexed by ONNX slot — the fusion write-back
+    // seeds value_shapes[output_names[k]] = output_tensors[k]), but in the fixup we
+    // only wire a DML OUTPUT tensor pointer for the requested slots and leave the
+    // rest null. DML then produces exactly the requested outputs at their FIXED
+    // schema indices (OutputSequence=0, OutputSingle=1, OutputCellSingle=2), so an
+    // unrequested output is never produced (no dangling node output) and the
+    // requested ones keep stable indices that match the default edge routing
+    // (from_output_index == ONNX output slot). lstmCell always leaves Y empty.
+    auto makeOut = [&](int onnx_out_idx, const std::vector<uint32_t>& fallback) -> DmlTensorInfo {
+        if (onnx_out_idx < static_cast<int>(outputs.size()) && !outputs[onnx_out_idx].empty()) {
+            const DmlTensorInfo* oi = LookupShape(value_shapes, outputs[onnx_out_idx]);
+            if (oi) return *oi;
+        }
+        return MakeTensorInfo(fallback, dtype);
+    };
+    bool want_y  = outputs.size() > 0 && !outputs[0].empty();
+    bool want_yh = outputs.size() > 1 && !outputs[1].empty();
+    bool want_yc = outputs.size() > 2 && !outputs[2].empty();
+    DmlTensorInfo y_info  = makeOut(0, {seq_length, num_directions, batch_size, hidden_size});
+    DmlTensorInfo yh_info = makeOut(1, {num_directions, batch_size, hidden_size});
+    DmlTensorInfo yc_info = makeOut(2, {num_directions, batch_size, hidden_size});
+    result.output_tensors = { y_info, yh_info, yc_info };
+    result.output_buffer_descs = { y_info.ToBufferDesc(), yh_info.ToBufferDesc(), yc_info.ToBufferDesc() };
+    result.output_tensor_descs.resize(3);
+
+    storage->desc.Direction         = direction;
+    storage->desc.ClipThreshold     = clip;
+    storage->desc.UseClipThreshold  = use_clip ? TRUE : FALSE;
+    storage->desc.CoupleInputForget = couple ? TRUE : FALSE;
+
+    result.desc_storage = storage;
+    result.op_desc = { DML_OPERATOR_LSTM, &storage->desc };
+
+    result.fixup = [storage, packed_of_slot, want_y, want_yh, want_yc](TranslatedOp& self) {
+        RebuildTensorDescPointers(self);
+        auto slotDesc = [&](int slot) -> const DML_TENSOR_DESC* {
+            int p = packed_of_slot[slot];
+            return p >= 0 ? &self.input_tensor_descs[p] : nullptr;
+        };
+        storage->desc.InputTensor            = slotDesc(0);
+        storage->desc.WeightTensor           = slotDesc(1);
+        storage->desc.RecurrenceTensor       = slotDesc(2);
+        storage->desc.BiasTensor             = slotDesc(3);
+        storage->desc.HiddenInitTensor       = slotDesc(4);
+        storage->desc.CellMemInitTensor      = slotDesc(5);
+        storage->desc.SequenceLengthsTensor  = slotDesc(6);
+        storage->desc.PeepholeTensor         = slotDesc(7);
+        storage->desc.OutputSequenceTensor   = want_y  ? &self.output_tensor_descs[0] : nullptr;
+        storage->desc.OutputSingleTensor     = want_yh ? &self.output_tensor_descs[1] : nullptr;
+        storage->desc.OutputCellSingleTensor = want_yc ? &self.output_tensor_descs[2] : nullptr;
+        for (size_t i = 0; i < storage->act_unions.size(); ++i)
+            storage->act_descs[i].Desc = &storage->act_unions[i];
+        storage->desc.ActivationDescs     = storage->act_descs.data();
+        storage->desc.ActivationDescCount = static_cast<UINT>(storage->act_descs.size());
+    };
+    result.FixupPointers();
+    return result;
+}
+
+// ---------------------------------------------------------------------------
 // Registry builder
 // ---------------------------------------------------------------------------
 
@@ -10118,11 +11799,24 @@ OpTranslatorRegistry BuildOpTranslatorRegistry() {
     registry["Sub"] = TranslateBinaryElementwise<DML_ELEMENT_WISE_SUBTRACT_OPERATOR_DESC, DML_OPERATOR_ELEMENT_WISE_SUBTRACT>;
     registry["Div"] = TranslateBinaryElementwise<DML_ELEMENT_WISE_DIVIDE_OPERATOR_DESC, DML_OPERATOR_ELEMENT_WISE_DIVIDE>;
 
-    registry["Relu"]    = TranslateUnaryActivation<DML_ACTIVATION_RELU_OPERATOR_DESC,    DML_OPERATOR_ACTIVATION_RELU>;
+    registry["Relu"]    = [](const OrtApi& api, const NodeView& node,
+        const std::unordered_map<std::string, DmlTensorInfo>& vs,
+        const std::unordered_map<std::string, const OrtValue*>& init) -> std::optional<TranslatedOp> {
+        auto ins = GetInputNames(api, node);
+        const DmlTensorInfo* in = ins.empty() ? nullptr : LookupShape(vs, ins[0]);
+        if (in) {
+            auto dt = in->data_type;
+            if (dt == DML_TENSOR_DATA_TYPE_INT8 || dt == DML_TENSOR_DATA_TYPE_INT16 ||
+                dt == DML_TENSOR_DATA_TYPE_INT32 || dt == DML_TENSOR_DATA_TYPE_INT64)
+                return TranslateReluInt(api, node, vs, init);  // DML activation RELU is float-only
+        }
+        return TranslateUnaryActivation<DML_ACTIVATION_RELU_OPERATOR_DESC, DML_OPERATOR_ACTIVATION_RELU>(api, node, vs, init);
+    };
     registry["Sigmoid"] = TranslateUnaryActivation<DML_ACTIVATION_SIGMOID_OPERATOR_DESC, DML_OPERATOR_ACTIVATION_SIGMOID>;
     registry["Tanh"]    = TranslateUnaryActivation<DML_ACTIVATION_TANH_OPERATOR_DESC,    DML_OPERATOR_ACTIVATION_TANH>;
 
     registry["MatMul"]    = TranslateMatMul;
+    registry["Einsum"]    = TranslateEinsum;
     registry["Softmax"]   = TranslateSoftmax;
     registry["Reshape"]   = TranslateReshape;
     registry["Flatten"]   = TranslateShapeOnly;
@@ -10147,7 +11841,7 @@ OpTranslatorRegistry BuildOpTranslatorRegistry() {
     registry["Sin"]        = TranslateUnaryActivation<DML_ELEMENT_WISE_SIN_OPERATOR_DESC,           DML_OPERATOR_ELEMENT_WISE_SIN>;
     registry["Sinh"]       = TranslateUnaryActivation<DML_ELEMENT_WISE_SINH_OPERATOR_DESC,          DML_OPERATOR_ELEMENT_WISE_SINH>;
     registry["Sqrt"]       = TranslateUnaryActivation<DML_ELEMENT_WISE_SQRT_OPERATOR_DESC,          DML_OPERATOR_ELEMENT_WISE_SQRT>;
-    registry["Tan"]        = TranslateUnaryActivation<DML_ELEMENT_WISE_TAN_OPERATOR_DESC,           DML_OPERATOR_ELEMENT_WISE_TAN>;
+    registry["Tan"]        = TranslateUnaryActivationHP<DML_ELEMENT_WISE_TAN_OPERATOR_DESC,         DML_OPERATOR_ELEMENT_WISE_TAN>;
     registry["Acos"]       = TranslateUnaryActivation<DML_ELEMENT_WISE_ACOS_OPERATOR_DESC,          DML_OPERATOR_ELEMENT_WISE_ACOS>;
     registry["Acosh"]      = TranslateUnaryActivation<DML_ELEMENT_WISE_ACOSH_OPERATOR_DESC,         DML_OPERATOR_ELEMENT_WISE_ACOSH>;
     registry["Asin"]       = TranslateUnaryActivation<DML_ELEMENT_WISE_ASIN_OPERATOR_DESC,          DML_OPERATOR_ELEMENT_WISE_ASIN>;
@@ -10318,6 +12012,14 @@ OpTranslatorRegistry BuildOpTranslatorRegistry() {
         auto* x_info     = LookupShape(vs, inputs[0]);
         auto* slope_info = LookupShape(vs, inputs[1]);
         if (!x_info || !slope_info) return std::nullopt;
+        // DML_OPERATOR_ACTIVATION_PARAMETERIZED_RELU is a float/<=32-bit-int activation and
+        // hard-fails (crashes session creation) on 64-bit integers. Decline so the node is not
+        // claimed rather than crashing. (Full int64 support needs a clip/mul/add decomposition —
+        // see branch wip/prelu-int64-decomposition.)
+        if (x_info->data_type == DML_TENSOR_DATA_TYPE_INT64 ||
+            x_info->data_type == DML_TENSOR_DATA_TYPE_UINT64) {
+            return std::nullopt;
+        }
         auto bc = BroadcastShapes(*x_info, *slope_info);
         if (!bc) return std::nullopt;
         auto* out_edge = LookupShape(vs, outputs[0]);
@@ -10358,7 +12060,7 @@ OpTranslatorRegistry BuildOpTranslatorRegistry() {
     registry["ReduceL1"]         = TranslateReduce<DML_REDUCE_FUNCTION_L1>;
     registry["ReduceL2"]         = TranslateReduce<DML_REDUCE_FUNCTION_L2>;
     registry["ReduceLogSum"]     = TranslateReduce<DML_REDUCE_FUNCTION_LOG_SUM>;
-    registry["ReduceLogSumExp"]  = TranslateReduce<DML_REDUCE_FUNCTION_LOG_SUM_EXP>;
+    registry["ReduceLogSumExp"]  = TranslateReduceLogSumExpStable;
     registry["ReduceSumSquare"]  = TranslateReduce<DML_REDUCE_FUNCTION_SUM_SQUARE>;
     registry["ArgMax"]    = TranslateArgMaxMin<DML_OPERATOR_ARGMAX, DML_ARGMAX_OPERATOR_DESC>;
     registry["ArgMin"]    = TranslateArgMaxMin<DML_OPERATOR_ARGMIN, DML_ARGMIN_OPERATOR_DESC>;
@@ -10574,6 +12276,7 @@ OpTranslatorRegistry BuildOpTranslatorRegistry() {
     registry["LpNormalization"]       = TranslateLpNormalization;
     registry["EyeLike"]               = TranslateEyeLike;
     registry["ReverseSequence"]       = TranslateReverseSequence;
+    registry["LSTM"]                  = TranslateLstm;
     registry["Crop"]                  = TranslateCrop;
     registry["MaxRoiPool"]            = TranslateMaxRoiPool;
     registry["MaxUnpool"]             = TranslateMaxUnpool;

@@ -59,6 +59,20 @@ namespace dml_ep {
 
         void ReleaseCompletedReferences();
 
+        // String-array node attributes (e.g. RNN "activations") captured at GetCapability time.
+        // The ORT C API KernelInfo cannot read string-array attributes, so the DML operator path
+        // would otherwise drop them. Keyed by node name, then attribute name.
+        void SetNodeStringArrayAttr(const std::string& node, const std::string& attr, std::vector<std::string> values) {
+            m_nodeStringArrayAttrs[node][attr] = std::move(values);
+        }
+        const std::vector<std::string>* GetNodeStringArrayAttr(const std::string& node, const std::string& attr) const {
+            auto n = m_nodeStringArrayAttrs.find(node);
+            if (n == m_nodeStringArrayAttrs.end()) return nullptr;
+            auto a = n->second.find(attr);
+            return a == n->second.end() ? nullptr : &a->second;
+        }
+        void ClearNodeStringArrayAttrs() { m_nodeStringArrayAttrs.clear(); }
+
         OrtStatus* CopyTensorsPlugin(const OrtValue** src_tensors_ptr,
                                     OrtValue** dst_tensors_ptr, OrtSyncStream** streams_ptr,
                                     size_t num_tensors);
@@ -164,6 +178,17 @@ namespace dml_ep {
 
         STDMETHOD_(ID3D12Resource*, DecodeResource)(void* allocation) const noexcept final;
 
+        // Reserve a persistent (never-recycled) descriptor range from the recorder's
+        // shared descriptor pool, for command-list reuse. Returns the shared heap plus the
+        // range's CPU/GPU handle starts. Because the range lives in the heap the recorder's
+        // per-op work also binds, a reuse list that binds this heap causes no descriptor-
+        // heap switch. Returns false on failure.
+        bool ReservePersistentDescriptors(
+            uint32_t numDescriptors,
+            ID3D12DescriptorHeap** heap,
+            D3D12_CPU_DESCRIPTOR_HANDLE* cpuHandle,
+            D3D12_GPU_DESCRIPTOR_HANDLE* gpuHandle) const noexcept;
+
         // The bucketized GPU allocator that owns this EP's device tensors. Lets a shared
         // DMLDataTransfer identify which EP owns a tensor so a copy runs on that EP's own
         // ExecutionContext/queue/fence.
@@ -232,6 +257,8 @@ namespace dml_ep {
         bool m_graphCaptureEnabled = false;
 
         std::unordered_map<int, std::vector<std::unique_ptr<DmlReusedCommandListState>>> m_capturedGraphs;
+        // node name -> (attr name -> string-array values); see Set/GetNodeStringArrayAttr.
+        std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::string>>> m_nodeStringArrayAttrs;
         std::unordered_set<int> m_graphCapturingDone;
         bool m_sessionInitialized = false;
         bool m_cpuSyncSpinningEnabled = false;

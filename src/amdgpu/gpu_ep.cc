@@ -11,7 +11,10 @@
 #include "gpu_routing_policy.h"  // select_backend, model_arch_hash, is_webnn
 #include "hip/utils.h"           // hipGetDeviceProperties for ASIC-based backend routing
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
+#include "onnxruntime_env_config_keys.h"  // kOrtEnvAllowVirtualDevices (skip HIP probe on the virtual/compiler path)
 
+#include <cstring>
+#include <vector>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -48,22 +51,34 @@ namespace gpu_ep {
 
 namespace {
 
-telemetry::Backend BackendForProfile(Profile profile) noexcept {
+Backend BackendForProfile(Profile profile) noexcept {
     switch (profile) {
         case Profile::Hip:
-            return telemetry::Backend::Hip;
+            return Backend::Hip;
 #ifdef USE_DML
         case Profile::Eager:
         case Profile::DirectX:
-            return telemetry::Backend::DirectML;
+            return Backend::DirectML;
 #endif
         case Profile::Auto:
         case Profile::Optimized:
         case Profile::MIGraphX:
         default:
             // Without DirectML support the wrapper always runs on MIGraphX.
-            return telemetry::Backend::MIGraphX;
+            return Backend::MIGraphX;
     }
+}
+
+telemetry::Backend ToTelemetryBackend(Backend backend) noexcept {
+    switch (backend) {
+        case Backend::DirectML:
+            return telemetry::Backend::DirectML;
+        case Backend::MIGraphX:
+            return telemetry::Backend::MIGraphX;
+        case Backend::Hip:
+            return telemetry::Backend::Hip;
+    }
+    return telemetry::Backend::Unknown;
 }
 
 }  // namespace
@@ -135,8 +150,8 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     const auto config_entries = key_value_pairs.GetKeyValuePairs();
     const std::string ep_prefix{"ep." + lowercase + "."};
 
-    OrtSessionOptions* local_session_options{};
-    THROW_IF_ERROR(ort_api.CreateSessionOptions(&local_session_options));
+    // Owned, so every throw below (e.g. a session routed to an unavailable backend) releases it.
+    Ort::SessionOptions local_session_options;
 
     ProviderOptions provider_options;
     for (const auto& [key, value] : config_entries) {
@@ -148,6 +163,41 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     }
 
     const ProviderInfo info{provider_options};
+
+    // Virtual-device / compiler-process context: the host sets env config allow_virtual_devices=1 for the WebNN
+    // compiler process. On that path we MUST route to DirectX and never probe HIP — amdhip64 is delay-loaded and
+    // statically imports the win32k-locked user32/gdi32, so calling hipGetDeviceProperties under the compiler-process
+    // Win32k lockdown raises a delay-load failure (0xC06D007E) and crashes the process. (Browsers that register us as
+    // MIGraphXExecutionProvider do not inject model_fw=webnn, so the model_fw check alone is insufficient.)
+    bool allow_virtual = false;
+    {
+        OrtKeyValuePairs* env_cfg = nullptr;
+        if (ep_api.GetEnvConfigEntries(&env_cfg) == nullptr && env_cfg != nullptr) {
+            Ort::ConstKeyValuePairs kv{env_cfg};
+            std::vector<const char*> keys, values;
+            kv.GetKeyValuePairs(keys, values);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (strcmp(keys[i], kOrtEnvAllowVirtualDevices) == 0 && strcmp(values[i], "1") == 0) {
+                    allow_virtual = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Dispatch half of the WebNN compile/dispatch separation. The host loads the precompiled EPContext
+    // blob with session.disable_model_compile=1; that blob was produced by the DirectX/DML backend in the
+    // compiler process, so the dispatch session MUST route to DirectX to consume it. The browser does not
+    // inject model_fw=webnn and the WebNN model carries no model_arch, so without this signal the gfx1151
+    // Auto heuristic falls through to the gfx11 -> MIGraphX bucket and the MIGraphX backend fails to load
+    // the DML blob ("EP_FAIL: Failed to call function"). Scoped to the Auto profile so explicit backends win.
+    bool dispatch_precompiled = false;
+    for (const auto& [key, value] : config_entries) {
+        if (key == "session.disable_model_compile" && value == "1") {
+            dispatch_precompiled = true;
+            break;
+        }
+    }
 
     // Telemetry is an internal EP facility. It is enabled by default and uses the
     // platform default directory (LocalLow on Windows).
@@ -177,6 +227,22 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     // env-gated, direct-to-stdout, greppable "[amdgpu-routing]" marker with key=value fields.
     const auto route_by_heuristic = [&]() -> Profile {
         const bool trace = ParseEnvironmentVariableWithDefault<bool>("ORT_AMDGPU_TRACE_ROUTING", false);
+        // WebNN always targets the DirectX/DML backend. Short-circuit before the HIP ASIC probe so the
+        // compiler-process / device-less path never initializes the HIP runtime: amdhip64 statically
+        // imports the win32k-locked user32/gdi32, which are unavailable under the Win32k-disable sandbox
+        // mitigation that the WebNN compiler process runs with. (Delay-loading HIP keeps the DLL off the
+        // load-time surface; skipping the call here keeps it off the run-time surface too.)
+        if (allow_virtual || (dispatch_precompiled && info.profile == Profile::Auto) ||
+            (is_webnn(info.model_fw) && info.profile == Profile::Auto)) {
+            if (trace) {
+                const char* why = allow_virtual ? "virtual-device"
+                                : dispatch_precompiled ? "dispatch-precompiled(disable_model_compile)"
+                                : "model_fw=webnn";
+                std::cout << "[amdgpu-routing] " << why
+                          << " -> DirectX (skip HIP probe)" << std::endl;
+            }
+            return Profile::DirectX;
+        }
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, info.device_id.value_or(0)) != hipSuccess) {
             if (trace) {
@@ -209,11 +275,10 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         return chosen;
     };
 
-#ifdef USE_DML
-    const auto create_directx_backend = [&] {
-        THROW_IF_ERROR(factory.CreateDirectXBackend(local_session_options, logger, backend_ep_));
+    const auto create_backend = [&](Backend backend) {
+        THROW_IF_ERROR(factory.CreateBackend(backend, local_session_options, logger,
+            backend_ep_, backend_ep_factory_, backend_get_telemetry_));
     };
-#endif
 
     const auto create_hip_backend = [&] {
         // Hip shares the AMDGPU EP name: forward ep.<amdgpu>.* except owned "profile".
@@ -226,7 +291,7 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             }
             THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options, key.c_str(), value.c_str()));
         }
-        THROW_IF_ERROR(factory.CreateHipBackend(local_session_options, logger, backend_ep_));
+        create_backend(Backend::Hip);
     };
 
     const auto create_migraphx_backend = [&] {
@@ -330,38 +395,28 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
                 get_name(mgx_ep::provider_option::kStaticPadOutputs).c_str(),
                 info.static_pad_outputs.value().c_str()));
         }
-        THROW_IF_ERROR(factory.CreateMIGraphXBackend(local_session_options, logger, backend_ep_));
+        create_backend(Backend::MIGraphX);
     };
 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
     const Profile effective = route_by_heuristic();
+    // DirectML not built (e.g. Linux): DirectML/Eager profiles map to MIGraphX here.
     backend_ = BackendForProfile(effective);
 
-#ifdef USE_DML
-    if (effective == Profile::Eager) {
-        create_directx_backend();
-    } else if (effective == Profile::DirectX) {
-        create_directx_backend();
-    } else if (effective == Profile::MIGraphX) {
-        create_migraphx_backend();
-    } else if (effective == Profile::Hip) {
-        create_hip_backend();
-    } else {
-        create_migraphx_backend();
+    // A routed backend that failed to load fails session creation with its stored load error,
+    // whether it was chosen explicitly or by Auto.
+    switch (backend_) {
+        case Backend::DirectML:
+            create_backend(Backend::DirectML);
+            break;
+        case Backend::Hip:
+            create_hip_backend();
+            break;
+        case Backend::MIGraphX:
+            create_migraphx_backend();
+            break;
     }
-#else
-    // DirectML not built (e.g. Linux): DirectML/Eager profiles fall back to MIGraphX.
-    if (effective == Profile::Hip) {
-        create_hip_backend();
-    } else {
-        create_migraphx_backend();
-    }
-#endif
-    // Capture per-EP now: the shared factory_ backend field is overwritten by a later
-    // umbrella EP (different backend). See PR for the cross-backend UAF details.
-    backend_ep_factory_ = factory_.GetBackendFactory();
-    ort_api.ReleaseSessionOptions(local_session_options);
 }
 
 ExecutionProvider::~ExecutionProvider() {
@@ -410,14 +465,13 @@ void ExecutionProvider::LogTelemetry(const Ort::ConstGraph& graph) const noexcep
         // Generic, backend-agnostic fields collected by the wrapper.
         telemetry::Record record;
         record.SetEpVersion(factory_.GetVersion())
-              .SetBackend(backend_)
+              .SetBackend(ToTelemetryBackend(backend_))
               .SetParentProcess(telemetry::ParentProcessName());
         const std::filesystem::path model_path{graph.GetModelPath()};
         if (model_path.has_filename()) {
             record.SetModelName(model_path.filename().string());
         }
-        if (const telemetry::GetBackendDataFn collect = factory_.GetBackendTelemetryFn();
-                collect != nullptr) {
+        if (const telemetry::GetBackendDataFn collect = backend_get_telemetry_; collect != nullptr) {
             telemetry::BackendData data{};
             if (collect(backend_ep_, &data)) {
                 record.Merge(data);

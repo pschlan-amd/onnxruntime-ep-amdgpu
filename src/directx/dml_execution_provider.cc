@@ -64,6 +64,28 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         ORT_CATCH_RETURN
     }
 
+    bool PluginDmlExecutionProviderImpl::ReservePersistentDescriptors(
+        uint32_t numDescriptors,
+        ID3D12DescriptorHeap** heap,
+        D3D12_CPU_DESCRIPTOR_HANDLE* cpuHandle,
+        D3D12_GPU_DESCRIPTOR_HANDLE* gpuHandle) const noexcept
+    {
+        ORT_TRY
+        {
+            if (!m_context || !heap || !cpuHandle || !gpuHandle) return false;
+            DescriptorRange range = m_context->ReservePersistentDescriptors(numDescriptors);
+            if (!range.heap) return false;
+            *heap = range.heap;
+            *cpuHandle = range.cpuHandle;
+            *gpuHandle = range.gpuHandle;
+            return true;
+        }
+        ORT_CATCH_GENERIC
+        {
+            return false;
+        }
+    }
+
     ID3D12Resource* __stdcall PluginDmlExecutionProviderImpl::DecodeResource(void* allocation) const noexcept
     {
         ORT_TRY
@@ -117,6 +139,22 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
             D3D_FEATURE_LEVEL_12_0,
             D3D_FEATURE_LEVEL_12_1
         };
+
+        // compile-only / virtual device (AOT path): d3d12Device is null. Skip all live
+        // feature queries and device-bound heap creation — the generate path serializes
+        // the DML graph IR without touching hardware. Capability is served statically
+        // (GetSupportedDeviceDataTypeMask) and the device-bound compile is deferred to
+        // the consume/dispatch session.
+        if (!d3d12Device)
+        {
+            m_isMcdmDevice = false;
+            m_areCustomHeapsSupported = true;
+            m_native16BitShaderOpsSupported = true;
+            THROW_IF_ERROR(ort_api.CreateCpuMemoryInfo(OrtDeviceAllocator, OrtMemTypeCPU, &m_cpuMemInfo));
+            THROW_IF_ERROR(ort_api.CreateMemoryInfo_V2("GPU", OrtMemoryInfoDeviceType_GPU, amd::VendorId,
+                0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &m_gpuMemInfo));
+            return;
+        }
 
         featureLevels.NumFeatureLevels = ARRAYSIZE(featureLevelsList);
         featureLevels.pFeatureLevelsRequested = featureLevelsList;
@@ -212,6 +250,13 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
     }
 
     std::vector<OrtAllocator*> PluginDmlExecutionProviderImpl::CreatePreferredAllocators() {
+        // compile-only / virtual device (AOT path): no D3D12 device → no GPU buffer
+        // allocator. The generate path never allocates/binds GPU tensors (it only
+        // serializes graph IR), so serve a CPU allocator only.
+        if (!m_d3d12Device) {
+            if (!m_cpuInputAllocator) m_cpuInputAllocator = std::make_shared<CpuAllocator>(m_cpuMemInfo);
+            return std::vector<OrtAllocator*>{ m_cpuInputAllocator.get() };
+        }
         if (!m_allocator)
         {
             // Create an allocator for D3D12 buffers used to hold tensor data. The returned buffers from the allocator

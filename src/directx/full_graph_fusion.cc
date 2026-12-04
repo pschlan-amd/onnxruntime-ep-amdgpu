@@ -1,6 +1,9 @@
 ﻿// Copyright (c) Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
+#include <cstdio>
+#include <cstring>
+#include <tuple>
 #include "full_graph_fusion.h"
 #include "fusion_utils.h"
 #include "ort_node_adapter.h"
@@ -25,6 +28,20 @@
 #include <numeric>
 #include <unordered_set>
 #include "dml_perf_timer.h"
+
+// DirectML helpers for EPContext graph serialization (SchemaHelpers::ConvertOperatorDesc,
+// DmlSerializedGraphDesc, SerializeDmlGraph). Include order mirrors DmlExecutionProvider/precomp.h.
+#include "external/DirectMLHelpers/ApiTraits.h"
+#include "external/DirectMLHelpers/ApiHelpers.h"
+#include "external/DirectMLHelpers/DirectMLSchema.h"
+#include "external/DirectMLHelpers/AbstractOperatorDesc.h"
+#include "external/DirectMLHelpers/GeneratedSchemaTypes.h"
+#include "external/DirectMLHelpers/SchemaHelpers.h"
+#include "external/DirectMLHelpers/GeneratedSchemaHelpers.h"
+#include "external/DirectMLHelpers/DmlSerializedGraphDesc.h"
+#include "external/DirectMLHelpers/DmlGraphSerialization.h"
+#include "external/DirectMLHelpers/DmlGraphDeserialization.h"
+#include "external/DirectMLHelpers/DmlGraphDescConverter.h"  // GraphDescBuilder::GraphDesc + DmlGraphFusionHelper::ConvertGraphDesc (lifted from #144-trimmed helpers)
 
 namespace dml_ep {
 
@@ -141,20 +158,26 @@ static std::unique_ptr<PluginReusableCommandList> BuildReusableCommandList(
 
     DML_BINDING_PROPERTIES binding_props = compiled_op->GetBindingProperties();
 
-    // Descriptor heap sized to the compiled op's requirement (shader-visible).
-    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
-    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    heap_desc.NumDescriptors = binding_props.RequiredDescriptorCount;
-    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    if (FAILED(d3d_device->CreateDescriptorHeap(
-            &heap_desc, IID_PPV_ARGS(state->heap.ReleaseAndGetAddressOf()))))
+    // Reserve a PERSISTENT descriptor range from the recorder's SHARED pool, rather than
+    // creating a private heap. The reuse list binds this same heap the recorder's per-op
+    // scratch binds, so replaying it does not force a descriptor-heap switch against
+    // surrounding per-op work (the dominant cost when a graph interleaves fused partitions
+    // with per-op fallback ops). The range is never recycled, so the handles baked into
+    // the recorded command list below stay valid for the heap's lifetime.
+    ID3D12DescriptorHeap* shared_heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = {};
+    if (!provider->ReservePersistentDescriptors(
+            binding_props.RequiredDescriptorCount, &shared_heap, &cpu_handle, &gpu_handle) ||
+        !shared_heap)
         return nullptr;
+    state->heap = shared_heap;  // keep-alive ref on the shared heap
 
-    // Binding table over that heap, dispatchable = the compiled graph op.
+    // Binding table over the reserved range, dispatchable = the compiled graph op.
     DML_BINDING_TABLE_DESC bt_desc = {};
     bt_desc.Dispatchable = compiled_op;
-    bt_desc.CPUDescriptorHandle = state->heap->GetCPUDescriptorHandleForHeapStart();
-    bt_desc.GPUDescriptorHandle = state->heap->GetGPUDescriptorHandleForHeapStart();
+    bt_desc.CPUDescriptorHandle = cpu_handle;
+    bt_desc.GPUDescriptorHandle = gpu_handle;
     bt_desc.SizeInDescriptors = binding_props.RequiredDescriptorCount;
     if (FAILED(dml_device->CreateBindingTable(
             &bt_desc, IID_PPV_ARGS(state->bindingTable.ReleaseAndGetAddressOf()))))
@@ -177,23 +200,11 @@ static std::unique_ptr<PluginReusableCommandList> BuildReusableCommandList(
         state->bindingTable->BindPersistentResource(&persistent_desc);
     }
 
-    // Temporary resource: allocate ONCE and own it for the list's lifetime (§T).
-    if (binding_props.TemporaryResourceSize > 0) {
-        ComPtr<ID3D12Resource> temp_resource;
-        ComPtr<IUnknown> temp_allocator;
-        if (FAILED(provider->AllocatePooledResource(
-                static_cast<size_t>(binding_props.TemporaryResourceSize),
-                AllocatorRoundingMode::Disabled,
-                temp_resource.GetAddressOf(),
-                temp_allocator.GetAddressOf())) || !temp_resource)
-            return nullptr;
-        DML_BUFFER_BINDING temp_binding = {
-            temp_resource.Get(), 0, binding_props.TemporaryResourceSize };
-        DML_BINDING_DESC temp_desc = { DML_BINDING_TYPE_BUFFER, &temp_binding };
-        state->bindingTable->BindTemporaryResource(&temp_desc);
-        state->temporaryResource = std::move(temp_resource);
-        state->temporaryAllocator = std::move(temp_allocator);
-    }
+    // Temporary resource: NOT allocated here. It is allocated per-execution from the
+    // bucketized pool in ExecuteReusableCommandList and re-bound each inference (§T),
+    // mirroring ORT so peak temp VRAM stays at one recycled buffer instead of one per
+    // list in the in-flight ring. Record only its size for the execute path.
+    state->temporaryResourceSize = binding_props.TemporaryResourceSize;
 
     ID3D12DescriptorHeap* heaps[] = { state->heap.Get() };
     state->graphicsCommandList->SetDescriptorHeaps(1, heaps);
@@ -248,7 +259,36 @@ static HRESULT ExecuteReusableCommandList(
         list.bindingTable->BindOutputs(
             gsl::narrow_cast<uint32_t>(output_descs.size()), output_descs.data());
 
-    // Temp is bound once at build time and owned by the list (§T) — nothing to do here.
+    // Temp: allocate PER-EXECUTION from the bucketized pool, bind (dirty-tested), and
+    // QueueReference the pooled allocation so it is not recycled until this submission's
+    // GPU work completes (§T), mirroring ORT's ExecuteReusableCommandList. The temp
+    // allocation is kept alive across the submit below via temp_allocator.
+    ComPtr<IUnknown> temp_allocator;
+    if (list.temporaryResourceSize > 0) {
+        ComPtr<ID3D12Resource> temp_resource;
+        // Rounding ENABLED: round the temp size up to a pooled bucket so repeated
+        // same-size allocations recycle the SAME physical buffer across inferences
+        // (DmlBucketizedBufferAllocator::AllocImpl). With Disabled, a non-bucket-sized
+        // temp takes the un-pooled branch and commits a fresh VRAM resource every
+        // inference, which also forces a queue drain. Mirrors ORT's AllocateTemporaryData,
+        // which uses the allocator's default rounding (Enabled after session init).
+        if (FAILED(provider->AllocatePooledResource(
+                static_cast<size_t>(list.temporaryResourceSize),
+                AllocatorRoundingMode::Enabled,
+                temp_resource.GetAddressOf(),
+                temp_allocator.GetAddressOf())) || !temp_resource)
+            return E_OUTOFMEMORY;
+
+        uint64_t temp_id = provider->TryGetPooledAllocationId(
+            temp_allocator.Get(), /*isInternalOperator=*/false);
+        if (!temp_id || list.tempBindingAllocId != temp_id) {
+            DML_BUFFER_BINDING temp_binding = {
+                temp_resource.Get(), 0, list.temporaryResourceSize };
+            DML_BINDING_DESC temp_desc = { DML_BINDING_TYPE_BUFFER, &temp_binding };
+            list.bindingTable->BindTemporaryResource(&temp_desc);
+        }
+        list.tempBindingAllocId = temp_id;
+    }
 
     // Submit the prebuilt closed list; capture the fence/value gating its next reuse.
     ComPtr<ID3D12Fence> fence;
@@ -259,12 +299,14 @@ static HRESULT ExecuteReusableCommandList(
     list.fence = fence;
     list.completionValue = completion_value;
 
-    // Keep objects alive until the submitted GPU work completes.
+    // Keep objects alive until the submitted GPU work completes. QueueReference on the
+    // pooled temp allocation defers its bucket return (synchronous on ComPtr release)
+    // until the fence drains, so the next same-size Alloc can safely recycle it.
     provider->QueueReference(list.graphicsCommandList.Get());
     provider->QueueReference(list.heap.Get());
     provider->QueueReference(list.bindingTable.Get());
     if (list.persistentAllocator) provider->QueueReference(list.persistentAllocator.Get());
-    if (list.temporaryAllocator) provider->QueueReference(list.temporaryAllocator.Get());
+    if (temp_allocator) provider->QueueReference(temp_allocator.Get());
     return S_OK;
 }
 
@@ -1685,8 +1727,141 @@ static void DrainDmlDebugMessages(PluginDmlExecutionProviderImpl* provider,
     }
 }
 
+// Derive the DML graph execution flags from the live compiled nodes.
+//   - DESCRIPTORS_VOLATILE for graphs of >= 5 nodes (command-list reuse needs it).
+//   - ALLOW_HALF_PRECISION_COMPUTATION when every tensor is fp16 and none is fp32,
+//     matching ORT's DmlOperator::GetExecutionFlags() to enable fp16 metacommand
+//     fast-paths. (See feedback_dml_exec_flags — the fp16 flag's presence is
+//     load-bearing for Conv metacommand performance.)
+static DML_EXECUTION_FLAGS DeriveGraphExecutionFlags(
+    const std::vector<CompiledNode>& compiled_nodes,
+    const std::vector<bool>& node_is_live)
+{
+    static constexpr size_t kMinNodeCountForDescriptorsVolatile = 5;
+    DML_EXECUTION_FLAGS exec_flags = DML_EXECUTION_FLAG_NONE;
+    if (compiled_nodes.size() >= kMinNodeCountForDescriptorsVolatile)
+        exec_flags |= DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE;
+
+    bool has_fp16 = false, has_fp32 = false;
+    for (size_t i = 0; i < compiled_nodes.size(); ++i) {
+        if (!node_is_live[i]) continue;
+        const auto& compiled_node = compiled_nodes[i];
+        for (const auto& t : compiled_node.translated->input_tensors)
+            if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT16) has_fp16 = true;
+            else if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT32) has_fp32 = true;
+        for (const auto& t : compiled_node.translated->output_tensors)
+            if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT16) has_fp16 = true;
+            else if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT32) has_fp32 = true;
+    }
+    if (has_fp16 && !has_fp32)
+        exec_flags |= DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION;
+
+    return exec_flags;
+}
+
+// ===========================================================================
+// FullGraphCompiler — compiles one fused subgraph partition into a DML graph +
+// FullGraphNodeComputeInfo. Holds the ~18 interdependent locals that the 12
+// Steps thread through one another as members, so each Step is an independently
+// readable method rather than a slice of one 800-line function. Run() drives the
+// Steps in order; any Step returning false means "abort this partition" and Run()
+// returns nullptr (per-op fallback), matching the original inline early-returns.
+// All Step bodies are verbatim moves of the original inline code.
+// ===========================================================================
+class FullGraphCompiler {
+public:
+    FullGraphCompiler(const OrtApi& ort_api,
+                      const OrtGraph* fused_subgraph,
+                      const std::unordered_map<std::string, const OrtValue*>& initializers,
+                      PluginDmlExecutionProviderImpl* provider,
+                      const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes,
+                      std::string* out_serialized_graph = nullptr,
+                      bool compile_only = false)
+        : ort_api(ort_api), fused_subgraph(fused_subgraph), initializers(initializers),
+          provider(provider), resolved_shapes(resolved_shapes),
+          out_serialized_graph(out_serialized_graph), compile_only(compile_only) {}
+
+    OrtNodeComputeInfo* Run();
+
+private:
+    bool TranslateNodes();          // Step 1-4 + dead-node strip
+    bool MarkOwnedInitializers();   // Step 5
+    bool CreateDmlOperators();      // Step 6
+    void BuildInputMap();           // Step 7
+    void BuildNodeDescriptors();    // Step 8
+    bool WireEdges();               // Step 9
+    bool CompileDmlGraph();         // Step 10
+    bool AllocateAndUpload();       // Step 11
+    OrtNodeComputeInfo* BuildKernelState();  // Step 12
+    void SerializeGraph();                   // EPContext: serialize the wired DML graph (after Step 9)
+    OrtNodeComputeInfo* BuildCompileOnlyStub();  // EPContext AOT: stub compute-info, no device work
+
+    const OrtApi& ort_api;
+    const OrtGraph* fused_subgraph;
+    const std::unordered_map<std::string, const OrtValue*>& initializers;
+    PluginDmlExecutionProviderImpl* provider;
+    const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes;
+    std::string* out_serialized_graph = nullptr;  // EPContext blob sink (nullptr = no EPContext)
+    bool compile_only = false;                    // AOT: build + serialize only, skip device work
+
+    SubgraphInfo subgraph;
+    size_t num_graph_inputs = 0;
+    size_t num_graph_outputs = 0;
+
+    std::vector<CompiledNode> compiled_nodes;
+    std::unordered_map<std::string, std::pair<size_t, size_t>> value_producer;
+    std::unordered_map<std::string, std::string> graph_input_aliases;
+    std::unordered_set<std::string> consumed_initializer_names;
+    std::unordered_set<std::string> dml_consumed_names;
+    std::vector<bool> node_is_live;
+
+    ComPtr<IDMLDevice> dml_device;
+    ComPtr<IDMLDevice1> dml_device1;
+
+    DmlInputMapResult input_map;
+    std::unordered_set<size_t> owned_graph_input_indices;
+
+    size_t total_dml_nodes = 0;
+    std::vector<size_t> dml_node_offset;
+    std::vector<DML_OPERATOR_GRAPH_NODE_DESC> op_node_descs;
+    std::vector<DML_CONSTANT_DATA_GRAPH_NODE_DESC> const_node_descs;
+    std::vector<DML_GRAPH_NODE_DESC> graph_nodes;
+    size_t const_node_base = 0;
+
+    std::vector<DML_INPUT_GRAPH_EDGE_DESC> input_edge_storage;
+    std::vector<DML_INTERMEDIATE_GRAPH_EDGE_DESC> intermediate_edge_storage;
+    std::vector<DML_OUTPUT_GRAPH_EDGE_DESC> output_edge_storage;
+    std::vector<DML_GRAPH_EDGE_DESC> input_edges;
+    std::vector<DML_GRAPH_EDGE_DESC> intermediate_edges;
+    std::vector<DML_GRAPH_EDGE_DESC> output_edges;
+    std::unordered_set<size_t> dml_inputs_with_edges;
+
+    ComPtr<IDMLCompiledOperator> compiled_op;
+    DML_EXECUTION_FLAGS exec_flags = DML_EXECUTION_FLAG_NONE;
+    ComPtr<ID3D12Resource> persistent_resource;
+    ComPtr<IUnknown> persistent_allocator;
+    std::optional<DML_BUFFER_BINDING> persistent_binding;
+    std::vector<InitBinding> const_graph_input_bindings;
+};
+
+OrtNodeComputeInfo* FullGraphCompiler::Run() {
+    if (!TranslateNodes())        return nullptr;
+    if (!MarkOwnedInitializers()) return nullptr;
+    if (!CreateDmlOperators())    return nullptr;
+    BuildInputMap();
+    BuildNodeDescriptors();
+    if (!WireEdges())             return nullptr;
+    // EPContext: serialize the wired DML graph before any device-bound step. In
+    // compile_only (AOT) mode the blob is the only product, so stop here.
+    if (out_serialized_graph)     SerializeGraph();
+    if (compile_only)             return BuildCompileOnlyStub();
+    if (!CompileDmlGraph())       return nullptr;
+    if (!AllocateAndUpload())     return nullptr;
+    return BuildKernelState();
+}
+
 // ---------------------------------------------------------------------------
-// FullGraphFusion::Compile
+// FullGraphFusion::Compile — thin driver over FullGraphCompiler.
 // ---------------------------------------------------------------------------
 
 OrtNodeComputeInfo* FullGraphFusion::Compile(
@@ -1694,15 +1869,31 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
     const OrtGraph*                                          fused_subgraph,
     const std::unordered_map<std::string, const OrtValue*>&  initializers,
     PluginDmlExecutionProviderImpl*                          provider,
-    const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes)
+    const std::unordered_map<std::string, std::vector<int64_t>>& resolved_shapes,
+    std::string*                                            out_serialized_graph,
+    bool                                                    compile_only)
+{
+    // compile_only requires a serialized-graph sink (the blob is the only product).
+    if (compile_only && out_serialized_graph == nullptr) return nullptr;
+    FullGraphCompiler compiler(ort_api, fused_subgraph, initializers, provider, resolved_shapes,
+                               out_serialized_graph, compile_only);
+    return compiler.Run();
+}
+
+// ---------------------------------------------------------------------------
+// FullGraphCompiler Step implementations (verbatim moves from the original
+// inline Compile body).
+// ---------------------------------------------------------------------------
+
+bool FullGraphCompiler::TranslateNodes()
 {
     // -----------------------------------------------------------------------
     // Step 1–3: Enumerate subgraph I/O, merge initializers, pre-seed shapes.
     // -----------------------------------------------------------------------
 
-    SubgraphInfo subgraph = BuildSubgraphInfo(ort_api, fused_subgraph, initializers, resolved_shapes);
-    const size_t num_graph_inputs  = subgraph.graph_input_vis.size();
-    const size_t num_graph_outputs = subgraph.graph_output_vis.size();
+    subgraph = BuildSubgraphInfo(ort_api, fused_subgraph, initializers, resolved_shapes);
+    num_graph_inputs  = subgraph.graph_input_vis.size();
+    num_graph_outputs = subgraph.graph_output_vis.size();
 
     // -----------------------------------------------------------------------
     // Step 4: Translate each node.
@@ -1710,13 +1901,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
 
     OpTranslatorRegistry registry = BuildOpTranslatorRegistry();
 
-    std::vector<CompiledNode> compiled_nodes;
     compiled_nodes.reserve(64);
-
-    std::unordered_map<std::string, std::pair<size_t, size_t>> value_producer;
-    std::unordered_map<std::string, std::string> graph_input_aliases;
-    std::unordered_set<std::string> consumed_initializer_names;
-    std::unordered_set<std::string> dml_consumed_names;
 
     size_t num_nodes = 0;
     ort_api.Graph_GetNumNodes(fused_subgraph, &num_nodes);
@@ -1731,13 +1916,13 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         ort_api.Node_GetOperatorType(node, &op_type);
         if (!op_type) {
             DML_PERF_LOG("[Compile] FAIL: null op_type\n");
-            return nullptr;
+            return false;
         }
 
         auto reg_it = registry.find(op_type);
         if (reg_it == registry.end()) {
             DML_PERF_LOG("[Compile] FAIL: no translator for op=", op_type, "\n");
-            return nullptr;
+            return false;
         }
 
         auto input_names  = fusion_utils::GetNodeInputNames(ort_api, node);
@@ -1750,7 +1935,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         auto translated = reg_it->second(ort_api, NodeView{ort_api, node}, subgraph.value_shapes, subgraph.all_initializers);
         if (!translated) {
             DML_PERF_LOG("[Compile] FAIL: translator returned nullopt for op=", op_type, "\n");
-            return nullptr;
+            return false;
         }
 
         DML_PERF_LOG("[Compile] OK: op=", op_type, "\n");
@@ -1858,7 +2043,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
     // value_producer). Nodes with refcount 0 are dead leaves. Killing a leaf
     // decrements its input producers' refcounts — if a producer hits 0, it
     // cascades. Single O(N) pass via work queue.
-    std::vector<bool> node_is_live(compiled_nodes.size(), true);
+    node_is_live.assign(compiled_nodes.size(), true);
     {
         for (const auto& [name, _] : subgraph.graph_output_map)
             dml_consumed_names.insert(name);
@@ -1913,20 +2098,26 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
             }
         }
     }
+    return true;
+}
 
-    // -----------------------------------------------------------------------
-    // Step 5: Mark OWNED_BY_DML initializer inputs.
-    //
-    // Passthrough aliases (e.g. Reshape output → original initializer) are
-    // resolved so bias tensors flowing through elided Reshape nodes are
-    // correctly recognized. Small initializers (<= kMaxConstNodeDataSize bytes)
-    // are excluded — they become constant graph nodes with embedded data.
-    // -----------------------------------------------------------------------
-
+// -----------------------------------------------------------------------
+// Step 5: Mark OWNED_BY_DML initializer inputs.
+// -----------------------------------------------------------------------
+bool FullGraphCompiler::MarkOwnedInitializers()
+{
     uint32_t owned_count = 0;
     for (size_t node_idx = 0; node_idx < compiled_nodes.size(); ++node_idx) {
         if (!node_is_live[node_idx]) continue;
         auto& compiled_node = compiled_nodes[node_idx];
+        // DML's recurrent operators (LSTM/GRU/RNN) reject DML_TENSOR_FLAG_OWNED_BY_DML on
+        // their weight/recurrence/bias tensors — IDMLDevice::CreateOperator fails E_INVALIDARG
+        // (verified: NONE compiles, OWNED_BY_DML does not). Conv/Gemm accept owned weights, but
+        // these do not. Leave their initializer inputs as ordinary runtime-bound graph inputs
+        // (ORT supplies the initializer data at dispatch), matching the pre-flight TryCompilePartition
+        // graph which already compiles them unflagged.
+        if (compiled_node.op_type == "LSTM" || compiled_node.op_type == "GRU" || compiled_node.op_type == "RNN")
+            continue;
         size_t dml_input_count = compiled_node.translated->input_tensors.size();
         for (size_t s = 0; s < compiled_node.input_names.size() && s < dml_input_count; ++s) {
             size_t name_idx = compiled_node.translated->input_name_reorder.empty()
@@ -1969,15 +2160,22 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         }
         consumed_initializer_names = std::move(filtered_consumed);
     }
+    return true;
+}
 
-    // -----------------------------------------------------------------------
-    // Step 6: Create IDMLOperator for each compiled node.
-    // -----------------------------------------------------------------------
+// -----------------------------------------------------------------------
+// Step 6: Create IDMLOperator for each compiled node.
+// -----------------------------------------------------------------------
+bool FullGraphCompiler::CreateDmlOperators()
+{
+    // compile_only (AOT): do NOT touch the device. Skip GetDmlDevice + CreateOperator;
+    // the assembly steps only read translator op_descs + edge indices, and the one
+    // device deref (op_node_descs .Get()) yields harmless nulls since CompileGraph is
+    // also skipped. dml_device/dml_device1 stay null and are unused on this path.
+    if (compile_only) return true;
 
-    ComPtr<IDMLDevice> dml_device;
-    if (FAILED(provider->GetDmlDevice(dml_device.GetAddressOf()))) return nullptr;
-    ComPtr<IDMLDevice1> dml_device1;
-    if (FAILED(dml_device.As(&dml_device1))) return nullptr;
+    if (FAILED(provider->GetDmlDevice(dml_device.GetAddressOf()))) return false;
+    if (FAILED(dml_device.As(&dml_device1))) return false;
 
     for (size_t i = 0; i < compiled_nodes.size(); ++i) {
         if (!node_is_live[i]) continue;
@@ -1987,7 +2185,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         if (FAILED(hr)) {
             DML_PERF_LOG("[Compile] FAIL: CreateOperator HR=", Hex(static_cast<uint32_t>(hr)),
                 " op=", compiled_node.op_type, "\n");
-            return nullptr;
+            return false;
         }
         DML_PERF_LOG("[Compile] CreateOperator OK: op=", compiled_node.op_type, "\n");
 
@@ -1998,35 +2196,26 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
             if (FAILED(hr)) {
                 DML_PERF_LOG("[Compile] FAIL: CreateOperator sub_node[", s, "] HR=",
                     Hex(static_cast<uint32_t>(hr)), " op=", compiled_node.op_type, "\n");
-                return nullptr;
+                return false;
             }
         }
     }
+    return true;
+}
 
-    // -----------------------------------------------------------------------
-    // Step 7: Build DML graph input map and constant nodes.
-    //
-    // Initializers reach Compile in two modes depending on ORT partitioning:
-    //
-    // Mode A — Initializers as fused subgraph graph inputs. ORT lists both
-    //   runtime tensors and initializers in Graph_GetInputs (e.g. 52 weights +
-    //   1 runtime input = 53 graph inputs). all_initializers is a subset.
-    //
-    // Mode B — Initializers via all_initializers only. ORT only exposes true
-    //   runtime inputs in the subgraph graph input list. Weights arrive only
-    //   through the session-level initializers map and are not in graph_input_vis.
-    //
-    // BuildDmlInputMap handles both modes and assigns compact DML index slots.
-    // -----------------------------------------------------------------------
-
-    DmlInputMapResult input_map = BuildDmlInputMap(
+// -----------------------------------------------------------------------
+// Step 7: Build DML graph input map and constant nodes (handles both the
+// initializers-as-graph-inputs and initializers-via-all_initializers modes).
+// -----------------------------------------------------------------------
+void FullGraphCompiler::BuildInputMap()
+{
+    input_map = BuildDmlInputMap(
         ort_api, subgraph.graph_input_vis,
         consumed_initializer_names, subgraph.value_shapes, subgraph.all_initializers);
 
     // Build owned_graph_input_indices: DML graph input indices whose tensors
     // carry DML_TENSOR_FLAG_OWNED_BY_DML. Uses input_map.dml_input_map so both Mode A
     // and Mode B initializers are covered.
-    std::unordered_set<size_t> owned_graph_input_indices;
     for (auto& compiled_node : compiled_nodes) {
         size_t dml_input_count = compiled_node.translated->input_tensors.size();
         for (size_t s = 0; s < compiled_node.input_names.size() && s < dml_input_count; ++s) {
@@ -2044,22 +2233,26 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Step 8: Build DML graph node descriptors.
-    // dml_node_offset[i] = index in graph_nodes of compiled_nodes[i]'s primary
-    // node. Sub_nodes follow immediately after.
-    // -----------------------------------------------------------------------
+    return;
+}
 
-    size_t total_dml_nodes = 0;
-    std::vector<size_t> dml_node_offset(compiled_nodes.size(), SIZE_MAX);
+// -----------------------------------------------------------------------
+// Step 8: Build DML graph node descriptors.
+// dml_node_offset[i] = index in graph_nodes of compiled_nodes[i]'s primary
+// node. Sub_nodes follow immediately after.
+// -----------------------------------------------------------------------
+void FullGraphCompiler::BuildNodeDescriptors()
+{
+    total_dml_nodes = 0;
+    dml_node_offset.assign(compiled_nodes.size(), SIZE_MAX);
     for (size_t i = 0; i < compiled_nodes.size(); ++i) {
         if (!node_is_live[i]) continue;
         dml_node_offset[i] = total_dml_nodes;
         total_dml_nodes += 1 + compiled_nodes[i].translated->sub_nodes.size();
     }
 
-    std::vector<DML_OPERATOR_GRAPH_NODE_DESC> op_node_descs(total_dml_nodes);
-    std::vector<DML_GRAPH_NODE_DESC> graph_nodes(total_dml_nodes);
+    op_node_descs.assign(total_dml_nodes, {});
+    graph_nodes.assign(total_dml_nodes, {});
     for (size_t i = 0; i < compiled_nodes.size(); ++i) {
         if (!node_is_live[i]) continue;
         size_t base = dml_node_offset[i];
@@ -2073,22 +2266,20 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
     }
 
     // Append constant graph nodes for small initializers (inline data).
-    std::vector<DML_CONSTANT_DATA_GRAPH_NODE_DESC> const_node_descs(input_map.constant_nodes.size());
+    const_node_descs.assign(input_map.constant_nodes.size(), {});
     for (size_t c = 0; c < input_map.constant_nodes.size(); ++c) {
         const_node_descs[c].Data = input_map.constant_nodes[c].data.data();
         const_node_descs[c].DataSize = input_map.constant_nodes[c].data.size();
         graph_nodes.push_back({ DML_GRAPH_NODE_TYPE_CONSTANT, &const_node_descs[c] });
     }
-    size_t const_node_base = total_dml_nodes; // operator nodes before constants
+    const_node_base = total_dml_nodes; // operator nodes before constants
+}
 
-    // -----------------------------------------------------------------------
-    // Step 9: Wire edges.
-    // -----------------------------------------------------------------------
-
-    std::vector<DML_INPUT_GRAPH_EDGE_DESC> input_edge_storage;
-    std::vector<DML_INTERMEDIATE_GRAPH_EDGE_DESC> intermediate_edge_storage;
-    std::vector<DML_OUTPUT_GRAPH_EDGE_DESC> output_edge_storage;
-
+// -----------------------------------------------------------------------
+// Step 9: Wire edges.
+// -----------------------------------------------------------------------
+bool FullGraphCompiler::WireEdges()
+{
     for (size_t node_idx = 0; node_idx < compiled_nodes.size(); ++node_idx) {
         if (!node_is_live[node_idx]) continue;
         const auto& compiled_node = compiled_nodes[node_idx];
@@ -2173,7 +2364,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
 
             DML_PERF_LOG("[Compile] FAIL: unresolved input '", name,
                 "' for op=", compiled_node.op_type, " slot=", input_slot, "\n");
-            return nullptr; // unresolved input
+            return false; // unresolved input
         }
 
         // Wire internal edges for sub_nodes.
@@ -2259,7 +2450,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         auto prod_it = value_producer.find(resolved);
         if (prod_it == value_producer.end()) {
             DML_PERF_LOG("[Compile] FAIL: unresolved output '", name, "' (resolved='", resolved, "')\n");
-            return nullptr;
+            return false;
         }
 
         size_t prod_compiled_idx = prod_it->second.first;
@@ -2290,27 +2481,152 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
     // Track which DML graph input indices have actual edges. Inputs with no
     // edges (e.g. shape params consumed at translation time) must not be bound
     // at dispatch — DML rejects bindings for edgeless inputs.
-    std::unordered_set<size_t> dml_inputs_with_edges;
     for (const auto& ie : input_edge_storage)
         dml_inputs_with_edges.insert(ie.GraphInputIndex);
 
     // Wrap storage in typed edge descriptors.
-    std::vector<DML_GRAPH_EDGE_DESC> input_edges(input_edge_storage.size());
+    input_edges.assign(input_edge_storage.size(), {});
     for (size_t i = 0; i < input_edge_storage.size(); ++i)
         input_edges[i] = { DML_GRAPH_EDGE_TYPE_INPUT, &input_edge_storage[i] };
 
-    std::vector<DML_GRAPH_EDGE_DESC> intermediate_edges(intermediate_edge_storage.size());
+    intermediate_edges.assign(intermediate_edge_storage.size(), {});
     for (size_t i = 0; i < intermediate_edge_storage.size(); ++i)
         intermediate_edges[i] = { DML_GRAPH_EDGE_TYPE_INTERMEDIATE, &intermediate_edge_storage[i] };
 
-    std::vector<DML_GRAPH_EDGE_DESC> output_edges(output_edge_storage.size());
+    output_edges.assign(output_edge_storage.size(), {});
     for (size_t i = 0; i < output_edge_storage.size(); ++i)
         output_edges[i] = { DML_GRAPH_EDGE_TYPE_OUTPUT, &output_edge_storage[i] };
 
-    // -----------------------------------------------------------------------
-    // Step 10: Compile the DML graph.
-    // -----------------------------------------------------------------------
+    return true;
+}
 
+// -----------------------------------------------------------------------
+// EPContext: serialize the wired DML graph (runs after Step 9 WireEdges).
+// -----------------------------------------------------------------------
+void FullGraphCompiler::SerializeGraph()
+{
+    // EPContext generation: serialize this DML graph so a later session can reload it
+    // (DeserializeDmlGraph + TryCreateCompiledOperator) without re-translating from ONNX.
+    // Mirrors the in-tree DmlGraphFusionHelper serialization, adapted to FullGraphFusion's
+    // node/edge storage: operator nodes (base + sub_nodes) in op_node_descs order, then
+    // constant nodes; edges are copied from the already-wired storage.
+    if (out_serialized_graph) {
+        try {
+            DmlSerializedGraphDesc sdesc;
+            sdesc.InputCount = static_cast<UINT>(input_map.total_dml_inputs);
+            sdesc.OutputCount = static_cast<UINT>(num_graph_outputs);
+
+            for (size_t i = 0; i < compiled_nodes.size(); ++i) {
+                if (!node_is_live[i]) continue;
+                sdesc.Nodes.push_back(DmlSerializedGraphNode{
+                    SchemaHelpers::ConvertOperatorDesc(compiled_nodes[i].translated->op_desc),
+                    "n" + std::to_string(sdesc.Nodes.size())});
+                for (const auto& sn : compiled_nodes[i].translated->sub_nodes)
+                    sdesc.Nodes.push_back(DmlSerializedGraphNode{
+                        SchemaHelpers::ConvertOperatorDesc(sn.op_desc),
+                        "n" + std::to_string(sdesc.Nodes.size())});
+            }
+            for (size_t c = 0; c < input_map.constant_nodes.size(); ++c) {
+                ConstantData cdata{
+                    const_cast<std::byte*>(reinterpret_cast<const std::byte*>(const_node_descs[c].Data)),
+                    static_cast<uint64_t>(const_node_descs[c].DataSize)};
+                sdesc.Nodes.push_back(DmlSerializedGraphNode{
+                    DmlSerializedGraphNodeConstantVariant{cdata}, "c" + std::to_string(c)});
+            }
+
+            // SerializeDmlGraph requires input/output graph edges to carry the graph
+            // input/output tensor name. Invert the name->index maps to recover them.
+            std::unordered_map<uint32_t, std::string> in_name_by_idx, out_name_by_idx;
+            for (const auto& [n, idx] : input_map.dml_input_map)
+                in_name_by_idx[static_cast<uint32_t>(idx)] = n;
+            for (const auto& [n, idx] : subgraph.graph_output_map)
+                out_name_by_idx[static_cast<uint32_t>(idx)] = n;
+
+            // Weights stay as OWNED_BY_DML graph inputs (bound at init on reload) — the
+            // in-tree pattern. DML CompileGraph rejects large inline constant nodes, so the
+            // weight DATA is framed into the blob trailer instead and uploaded on reload.
+            for (const auto& e : input_edge_storage) {
+                auto it = in_name_by_idx.find(e.GraphInputIndex);
+                std::string nm = (it != in_name_by_idx.end()) ? it->second
+                    : ("graph_input_" + std::to_string(e.GraphInputIndex));
+                sdesc.InputEdges.push_back(DmlInputSerializedGraphEdge{
+                    e.GraphInputIndex, e.ToNodeIndex, e.ToNodeInputIndex, std::move(nm)});
+            }
+            for (const auto& e : intermediate_edge_storage)
+                sdesc.IntermediateEdges.push_back(DmlIntermediateSerializedGraphEdge{
+                    e.FromNodeIndex, e.FromNodeOutputIndex, e.ToNodeIndex, e.ToNodeInputIndex,
+                    "intermediate_" + std::to_string(e.FromNodeIndex) + "_" +
+                        std::to_string(e.FromNodeOutputIndex)});
+            for (const auto& e : output_edge_storage) {
+                auto it = out_name_by_idx.find(e.GraphOutputIndex);
+                std::string nm = (it != out_name_by_idx.end()) ? it->second
+                    : ("graph_output_" + std::to_string(e.GraphOutputIndex));
+                sdesc.OutputEdges.push_back(DmlOutputSerializedGraphEdge{
+                    e.FromNodeIndex, e.FromNodeOutputIndex, e.GraphOutputIndex, std::move(nm)});
+            }
+
+            auto fb = SerializeDmlGraph(sdesc);
+
+            // Blob framing (ep_cache_context):
+            //   [u64 fb_size][fb bytes][u32 W][W x (u32 dml_input_idx, u64 size)][weight data...]
+            // Weights are the OWNED_BY_DML DML inputs; their bytes travel here so the reload
+            // path can upload + bind them at InitializeOperator (no external initializers).
+            auto append_pod = [](std::string& s, auto v) {
+                s.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+            std::string& out = *out_serialized_graph;
+            out.clear();
+            append_pod(out, static_cast<uint64_t>(fb.size()));
+            out.append(reinterpret_cast<const char*>(fb.data()), fb.size());
+
+            std::vector<std::tuple<uint32_t, const char*, uint64_t>> weights;  // idx, data, size
+            for (const auto& wname : input_map.ordered_initializer_names) {
+                auto di = input_map.dml_input_map.find(wname);
+                if (di == input_map.dml_input_map.end()) continue;
+                auto vs = subgraph.value_shapes.find(wname);
+                auto iv = subgraph.all_initializers.find(wname);
+                if (vs == subgraph.value_shapes.end() || iv == subgraph.all_initializers.end() || !iv->second)
+                    throw std::runtime_error("EPContext serialize: missing weight data for '" + wname + "'");
+                void* raw = nullptr;
+                if (ort_api.GetTensorMutableData(const_cast<OrtValue*>(iv->second), &raw) != nullptr || raw == nullptr)
+                    throw std::runtime_error("EPContext serialize: GetTensorMutableData failed for '" + wname + "'");
+                weights.emplace_back(static_cast<uint32_t>(di->second),
+                    reinterpret_cast<const char*>(raw), static_cast<uint64_t>(vs->second.total_bytes));
+            }
+            append_pod(out, static_cast<uint32_t>(weights.size()));
+            for (auto& [idx, data, size] : weights) { append_pod(out, idx); append_pod(out, size); }
+            for (auto& [idx, data, size] : weights) out.append(data, static_cast<size_t>(size));
+        } catch (const std::exception&) {
+            out_serialized_graph->clear();  // serialization failed -> caller skips EPContext node
+        } catch (...) {
+            out_serialized_graph->clear();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// EPContext AOT (compile_only): return a stub compute-info; no device work.
+// -----------------------------------------------------------------------
+OrtNodeComputeInfo* FullGraphCompiler::BuildCompileOnlyStub()
+{
+    // compile_only (AOT / compiler-process): the serialized blob is the only product.
+    // Skip all device-bound work below (CompileGraph, binding props, init upload, Flush)
+    // and return a stub compute-info so the caller emits the EPContext node. Compute is
+    // never run on this path — the blob is dispatched by a separate device-ful session.
+    if (out_serialized_graph->empty()) return nullptr;  // serialize failed -> skip node
+    auto* info = new FullGraphNodeComputeInfo();
+    info->state = nullptr;  // no runtime kernel in compile-only
+    info->Compute = [](OrtNodeComputeInfo*, void*, OrtKernelContext*) noexcept -> OrtStatus* {
+        return OrtGetApiBase()->GetApi(ORT_API_VERSION)->CreateStatus(ORT_EP_FAIL,
+            "compile-only (AOT) EP: Compute is unavailable; dispatch the EPContext blob in a device-ful session");
+    };
+    return info;
+}
+
+// -----------------------------------------------------------------------
+// Step 10: Compile the DML graph.
+// -----------------------------------------------------------------------
+bool FullGraphCompiler::CompileDmlGraph()
+{
     DML_GRAPH_DESC graph_desc{};
     graph_desc.InputCount = static_cast<UINT>(input_map.total_dml_inputs);
     graph_desc.OutputCount = static_cast<UINT>(num_graph_outputs);
@@ -2323,30 +2639,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
     graph_desc.IntermediateEdgeCount = static_cast<UINT>(intermediate_edges.size());
     graph_desc.IntermediateEdges = intermediate_edges.data();
 
-    ComPtr<IDMLCompiledOperator> compiled_op;
-    static constexpr size_t kMinNodeCountForDescriptorsVolatile = 5;
-    DML_EXECUTION_FLAGS exec_flags = DML_EXECUTION_FLAG_NONE;
-    if (compiled_nodes.size() >= kMinNodeCountForDescriptorsVolatile)
-        exec_flags |= DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE;
-
-    // Match ORT's DmlOperator::GetExecutionFlags(): allow half precision when all
-    // tensors in the graph are fp16 (no fp32).  This enables metacommand fast-paths
-    // on hardware that supports them.
-    {
-        bool has_fp16 = false, has_fp32 = false;
-        for (size_t i = 0; i < compiled_nodes.size(); ++i) {
-            if (!node_is_live[i]) continue;
-            const auto& compiled_node = compiled_nodes[i];
-            for (const auto& t : compiled_node.translated->input_tensors)
-                if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT16) has_fp16 = true;
-                else if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT32) has_fp32 = true;
-            for (const auto& t : compiled_node.translated->output_tensors)
-                if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT16) has_fp16 = true;
-                else if (t.data_type == DML_TENSOR_DATA_TYPE_FLOAT32) has_fp32 = true;
-        }
-        if (has_fp16 && !has_fp32)
-            exec_flags |= DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION;
-    }
+    exec_flags = DeriveGraphExecutionFlags(compiled_nodes, node_is_live);
 
     DML_PERF_LOG("[Compile] CompileGraph: nodes=", graph_desc.NodeCount,
         " inputs=", graph_desc.InputCount,
@@ -2386,17 +2679,16 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         DML_PERF_LOG("[Compile] FAIL: CompileGraph returned HR=0x", Hex(static_cast<uint32_t>(hr)),
             "  nodes=", compiled_nodes.size(), "\n");
         DrainDmlDebugMessages(provider, "CompileGraph");
-        return nullptr;
+        return false;
     }
+    return true;
+}
 
-    // -----------------------------------------------------------------------
-    // Step 11: Allocate persistent resource and upload initializers.
-    // -----------------------------------------------------------------------
-
-    ComPtr<ID3D12Resource> persistent_resource;
-    ComPtr<IUnknown> persistent_allocator;
-    std::optional<DML_BUFFER_BINDING> persistent_binding;
-
+// -----------------------------------------------------------------------
+// Step 11: Allocate persistent resource and upload initializers.
+// -----------------------------------------------------------------------
+bool FullGraphCompiler::AllocateAndUpload()
+{
     auto binding_props = compiled_op->GetBindingProperties();
     UINT64 persistent_size = binding_props.PersistentResourceSize;
     DML_PERF_LOG("[Compile] BindingProperties: persistent=", persistent_size,
@@ -2407,17 +2699,17 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
                 static_cast<size_t>(persistent_size), AllocatorRoundingMode::Disabled,
                 persistent_resource.GetAddressOf(),
                 persistent_allocator.GetAddressOf())))
-            return nullptr;
+            return false;
         persistent_binding = DML_BUFFER_BINDING{
             persistent_resource.Get(), 0, persistent_size };
     }
 
-    std::vector<InitBinding> const_graph_input_bindings(input_map.total_dml_inputs);
+    const_graph_input_bindings.assign(input_map.total_dml_inputs, InitBinding{});
     if (!UploadInitializers(
             ort_api, provider, input_map, owned_graph_input_indices,
             subgraph.graph_input_vis, subgraph.value_shapes, subgraph.all_initializers,
             const_graph_input_bindings))
-        return nullptr;
+        return false;
 
     // Build init input bindings array indexed by DML graph input index.
     std::vector<DML_BUFFER_BINDING> init_input_bindings(input_map.total_dml_inputs, DML_BUFFER_BINDING{});
@@ -2435,7 +2727,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
             compiled_op.Get(), persistent_ptr,
             gsl::make_span(init_input_bindings)))) {
         DrainDmlDebugMessages(provider, "InitializeOperator");
-        return nullptr;
+        return false;
     }
 
     // Flush to execute pending GPU work. If the device was removed (e.g. due
@@ -2450,7 +2742,7 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
             DML_PERF_LOG("[Compile] FAIL: init/flush threw (device removed?): ", e.what(), "\n");
         });
         DrainDmlDebugMessages(provider, "Flush-threw");
-        return nullptr;
+        return false;
     }
 
     provider->QueueReference(compiled_op.Get());
@@ -2460,11 +2752,14 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
         if (init_binding.gpu_resource) provider->QueueReference(init_binding.gpu_resource.Get());
     }
     const_graph_input_bindings.clear();
+    return true;
+}
 
-    // -----------------------------------------------------------------------
-    // Step 12: Build kernel state.
-    // -----------------------------------------------------------------------
-
+// -----------------------------------------------------------------------
+// Step 12: Build kernel state.
+// -----------------------------------------------------------------------
+OrtNodeComputeInfo* FullGraphCompiler::BuildKernelState()
+{
     auto kernel_state = std::make_unique<FullGraphKernelState>();
     kernel_state->provider = provider;
     kernel_state->ort_api = &ort_api;
@@ -2513,6 +2808,51 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
             (it != subgraph.value_shapes.end()) ? it->second.total_bytes : 0;
         if (owned_graph_input_indices.count(dml_idx))
             kernel_state->runtime_input_is_owned[dml_idx] = true;
+    }
+
+    // Mode-B initializers that are NOT owned (e.g. LSTM/GRU/RNN weights — DML's recurrent
+    // CreateOperator rejects OWNED_BY_DML on them, so Step 5 skips the owned flag). They are
+    // DML graph inputs with no binding path otherwise: the runtime-input loop only covers
+    // subgraph graph inputs, and owned init-baking is skipped. Without binding, the LSTM reads
+    // unbound VRAM -> GPU TDR (0x887A0005). Route them through the shared-initializer mechanism:
+    // upload the constant data once here, bind it every dispatch in FullGraph_Compute (Flags=NONE).
+    {
+        bool uploaded_any = false;
+        for (const auto& name : input_map.ordered_initializer_names) {
+            auto di_it = input_map.dml_input_map.find(name);
+            if (di_it == input_map.dml_input_map.end()) continue;
+            size_t dml_idx = di_it->second;
+            if (owned_graph_input_indices.count(dml_idx)) continue;          // owned -> baked at init
+            if (kernel_state->shared_initializers.count(name)) continue;     // already uploaded
+            auto init_it = subgraph.all_initializers.find(name);
+            if (init_it == subgraph.all_initializers.end() || !init_it->second) continue;
+            void* cpu_ptr = nullptr;
+            OrtStatus* st = ort_api.GetTensorMutableData(const_cast<OrtValue*>(init_it->second), &cpu_ptr);
+            if (st || !cpu_ptr) { if (st) ort_api.ReleaseStatus(st); continue; }
+            OrtTensorTypeAndShapeInfo* tsi = nullptr;
+            ort_api.GetTensorTypeAndShape(const_cast<OrtValue*>(init_it->second), &tsi);
+            size_t elem_count = 0; ONNXTensorElementDataType dt = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+            if (tsi) {
+                DML_EP_RELEASE_IGNORED_STATUS(ort_api, ort_api.GetTensorShapeElementCount(tsi, &elem_count));
+                ort_api.GetTensorElementType(tsi, &dt);
+                ort_api.ReleaseTensorTypeAndShapeInfo(tsi);
+            }
+            uint64_t actual_bytes = static_cast<uint64_t>(elem_count) * DmlDataTypeSize(OnnxDtypeToDml(dt));
+            auto shape_it = subgraph.value_shapes.find(name);
+            uint64_t bytes = (shape_it != subgraph.value_shapes.end()) ? shape_it->second.total_bytes : 0;
+            if (bytes == 0) continue;
+            uint64_t upload_bytes = std::min(bytes, actual_bytes > 0 ? actual_bytes : bytes);
+            FullGraphKernelState::SharedInitializer si;
+            if (FAILED(provider->AllocatePooledResource(static_cast<size_t>(bytes),
+                    AllocatorRoundingMode::Disabled, si.gpu_resource.GetAddressOf(),
+                    si.allocator_ref.GetAddressOf()))) continue;
+            if (FAILED(provider->UploadToResource(si.gpu_resource.Get(), cpu_ptr, upload_bytes))) continue;
+            si.bytes = bytes;
+            kernel_state->shared_initializers[name] = std::move(si);
+            kernel_state->shared_initializer_slots.emplace_back(dml_idx, name);
+            uploaded_any = true;
+        }
+        if (uploaded_any) { provider->WaitForOutstandingWork(); provider->TrimUploadHeap(); }
     }
 
     kernel_state->num_outputs     = num_graph_outputs;
@@ -4353,6 +4693,229 @@ static bool CompileFromSnapshot(
     DML_PERF_LOG("[RuntimeFusion] CompileFromSnapshot OK: variant compiled\n");
     return true;
 }
+// ---------------------------------------------------------------------------
+// FullGraphFusion::CompileEpContext — Tier-0 EPContext reload (consume)
+//
+// Rebuild a compute kernel directly from the serialized DML graph embedded in an
+// EPContext node, skipping ONNX translation. The blob is self-contained (weights
+// embedded as inline constant nodes), so the DML graph has only runtime inputs.
+// ---------------------------------------------------------------------------
+OrtNodeComputeInfo* FullGraphFusion::CompileEpContext(
+    const OrtApi&                    ort_api,
+    const std::string&               serialized_graph,
+    const OrtNode*                   fused_node,
+    PluginDmlExecutionProviderImpl*  provider)
+{
+    using Microsoft::WRL::ComPtr;
+    if (serialized_graph.empty() || fused_node == nullptr || provider == nullptr) return nullptr;
+
+    auto elem_size = [](ONNXTensorElementDataType t) -> size_t {
+        switch (t) {
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32: return 4;
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16: return 2;
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64: return 8;
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+            case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: return 1;
+            default: return 0;
+        }
+    };
+
+    try {
+        // 1. Parse the framed blob: [u64 fb_size][fb][u32 W][W x (u32 idx,u64 size)][weight data].
+        const char* base = serialized_graph.data();
+        const size_t blob_size = serialized_graph.size();
+        if (blob_size < sizeof(uint64_t)) return nullptr;
+        uint64_t fb_size = 0; std::memcpy(&fb_size, base, sizeof(fb_size));
+        size_t off = sizeof(uint64_t);
+        if (off + fb_size > blob_size) return nullptr;
+
+        std::vector<std::unique_ptr<std::byte[]>> rawData;
+        DmlSerializedGraphDesc desc = DeserializeDmlGraph(
+            reinterpret_cast<const uint8_t*>(base + off), rawData);
+        off += static_cast<size_t>(fb_size);
+
+        // Weight trailer: index table, then concatenated data.
+        struct WInfo { uint32_t idx; uint64_t size; const char* data; };
+        std::vector<WInfo> weights;
+        if (off + sizeof(uint32_t) <= blob_size) {
+            uint32_t W = 0; std::memcpy(&W, base + off, sizeof(W)); off += sizeof(W);
+            weights.resize(W);
+            for (uint32_t i = 0; i < W; ++i) {
+                if (off + 12 > blob_size) return nullptr;
+                std::memcpy(&weights[i].idx,  base + off, 4); off += 4;
+                std::memcpy(&weights[i].size, base + off, 8); off += 8;
+            }
+            for (uint32_t i = 0; i < W; ++i) {
+                if (off + weights[i].size > blob_size) return nullptr;
+                weights[i].data = base + off; off += static_cast<size_t>(weights[i].size);
+            }
+        }
+
+        const uint32_t input_count  = desc.InputCount;
+        const uint32_t output_count = desc.OutputCount;
+
+        // DML input index of each weight (owned, bound at init, not a runtime input).
+        std::unordered_set<uint32_t> weight_idx_set;
+        for (const auto& w : weights) weight_idx_set.insert(w.idx);
+
+        // DML_TENSOR_FLAG_OWNED_BY_DML does not survive the SerializeDmlGraph flatbuffer
+        // round-trip, so re-apply it to every operator input fed by a weight graph input.
+        // Without it DML treats the weights as regular inputs and the init bindings fault.
+        for (const auto& e : desc.InputEdges) {
+            if (!weight_idx_set.count(e.GraphInputIndex)) continue;
+            if (e.ToNodeIndex >= desc.Nodes.size()) continue;
+            if (!std::holds_alternative<AbstractOperatorDesc>(desc.Nodes[e.ToNodeIndex].Desc)) continue;
+            auto tensors = std::get<AbstractOperatorDesc>(desc.Nodes[e.ToNodeIndex].Desc).GetInputTensors();
+            if (e.ToNodeInputIndex < tensors.size() && tensors[e.ToNodeInputIndex])
+                tensors[e.ToNodeInputIndex]->flags |= DML_TENSOR_FLAG_OWNED_BY_DML;
+        }
+
+        // runtime input tensor name -> DML graph input index.
+        std::unordered_map<std::string, uint32_t> input_name_to_idx;
+        for (const auto& e : desc.InputEdges)
+            if (!e.Name.empty()) input_name_to_idx.emplace(e.Name, e.GraphInputIndex);
+
+        // 2. Convert the serialized graph into a DML_GRAPH_DESC. Passing null index maps
+        //    = "the caller owns DML bindings" (sequential graph input indices).
+        GraphDescBuilder::GraphDesc gd;
+        static_cast<DmlSerializedGraphDesc&>(gd) = std::move(desc);
+        gd.reuseCommandList = false;
+
+        ComPtr<IDMLDevice> device;
+        if (FAILED(provider->GetDmlDevice(device.GetAddressOf())) || !device) return nullptr;
+        ComPtr<IDMLDevice1> device1;
+        if (FAILED(device.As(&device1))) return nullptr;
+
+        StackAllocator<1024> allocator;
+        DML_GRAPH_DESC dmlGraphDesc = {};
+        std::vector<ComPtr<IDMLOperator>> dmlOperators;
+        std::vector<DML_GRAPH_NODE_DESC> dmlGraphNodes;
+        std::vector<DML_GRAPH_EDGE_DESC> dmlInputEdges, dmlOutputEdges, dmlIntermediateEdges;
+        DmlGraphFusionHelper::ConvertGraphDesc<1024>(
+            gd, input_count, output_count, device.Get(), allocator,
+            /*serializedGraphInputIndexToSubgraphInputIndex*/ nullptr,
+            /*serializedGraphLargeConstantNameToSubgraphInputIndex*/ nullptr,
+            dmlGraphDesc, dmlOperators, dmlGraphNodes,
+            dmlInputEdges, dmlOutputEdges, dmlIntermediateEdges);
+
+        // 3. Compile the DML graph (weights are OWNED_BY_DML inputs, not inline constants).
+        DML_EXECUTION_FLAGS flags = DML_EXECUTION_FLAG_NONE;
+        if (!provider->MetacommandsEnabled()) flags |= DML_EXECUTION_FLAG_DISABLE_META_COMMANDS;
+        ComPtr<IDMLCompiledOperator> compiled_op;
+        if (FAILED(device1->CompileGraph(&dmlGraphDesc, flags, IID_PPV_ARGS(compiled_op.GetAddressOf())))
+            || !compiled_op)
+            return nullptr;
+
+        // 4. Persistent resource, then upload each weight to a GPU resource and bind it as
+        //    an init input (OWNED_BY_DML data is baked into the persistent resource at init).
+        ComPtr<ID3D12Resource> persistent_resource;
+        ComPtr<IUnknown> persistent_allocator;
+        std::optional<DML_BUFFER_BINDING> persistent_binding;
+        auto bp = compiled_op->GetBindingProperties();
+        if (bp.PersistentResourceSize > 0) {
+            if (FAILED(provider->AllocatePooledResource(
+                    static_cast<size_t>(bp.PersistentResourceSize), AllocatorRoundingMode::Disabled,
+                    persistent_resource.GetAddressOf(), persistent_allocator.GetAddressOf())))
+                return nullptr;
+            persistent_binding = DML_BUFFER_BINDING{ persistent_resource.Get(), 0, bp.PersistentResourceSize };
+        }
+
+        std::vector<DML_BUFFER_BINDING> init_bindings(input_count, DML_BUFFER_BINDING{});
+        std::vector<ComPtr<ID3D12Resource>> weight_resources;
+        std::vector<ComPtr<IUnknown>>       weight_allocs;
+        weight_resources.reserve(weights.size());
+        weight_allocs.reserve(weights.size());
+        for (const auto& w : weights) {
+            if (w.idx >= input_count || w.size == 0) continue;
+            ComPtr<ID3D12Resource> res; ComPtr<IUnknown> alloc;
+            if (FAILED(provider->AllocatePooledResource(static_cast<size_t>(w.size),
+                    AllocatorRoundingMode::Disabled, res.GetAddressOf(), alloc.GetAddressOf())))
+                return nullptr;
+            if (FAILED(provider->UploadToResource(res.Get(), w.data, w.size)))
+                return nullptr;
+            init_bindings[w.idx] = DML_BUFFER_BINDING{ res.Get(), 0, w.size };
+            weight_resources.push_back(std::move(res));
+            weight_allocs.push_back(std::move(alloc));
+        }
+
+        const DML_BUFFER_BINDING* persistent_ptr = persistent_binding ? &*persistent_binding : nullptr;
+        if (FAILED(provider->InitializeOperator(compiled_op.Get(), persistent_ptr,
+                gsl::make_span(init_bindings))))
+            return nullptr;
+        provider->Flush();
+        provider->QueueReference(compiled_op.Get());
+        if (persistent_allocator) provider->QueueReference(persistent_allocator.Get());
+        for (auto& a : weight_allocs)    if (a) provider->QueueReference(a.Get());
+        for (auto& r : weight_resources) if (r) provider->QueueReference(r.Get());
+
+        // 5. Build kernel state. Weights are OWNED (baked into the persistent resource at
+        //    init) so Compute skips them; only the EPContext node's own inputs are bound at
+        //    run time. I/O byte sizes and output dims come from the node's value infos.
+        auto ks = std::make_unique<FullGraphKernelState>();
+        ks->provider = provider;
+        ks->ort_api = &ort_api;
+        ks->compiled_op = std::move(compiled_op);
+        ks->persistent_resource = std::move(persistent_resource);
+        ks->persistent_allocator = std::move(persistent_allocator);
+        ks->persistent_binding = persistent_binding;
+        ks->num_runtime_inputs = input_count;
+        ks->num_initializers = 0;
+        ks->runtime_input_bytes.assign(input_count, 0);
+        ks->runtime_input_is_owned.assign(input_count, false);
+        for (uint32_t i : weight_idx_set) if (i < input_count) ks->runtime_input_is_owned[i] = true;
+        for (uint32_t i = 0; i < input_count; ++i) ks->dml_inputs_with_edges.insert(i);
+
+        Ort::ConstNode node{fused_node};
+        auto node_inputs  = node.GetInputs();
+        auto node_outputs = node.GetOutputs();
+
+        ks->num_subgraph_inputs = node_inputs.size();
+        ks->subgraph_to_dml_input.assign(node_inputs.size(), SIZE_MAX);
+        for (size_t i = 0; i < node_inputs.size(); ++i) {
+            std::string nm = node_inputs[i].GetName();
+            auto it = input_name_to_idx.find(nm);
+            if (it == input_name_to_idx.end()) continue;  // not a wired DML input
+            const uint32_t dml_idx = it->second;
+            ks->subgraph_to_dml_input[i] = dml_idx;
+            auto tti = node_inputs[i].TypeInfo().GetTensorTypeAndShapeInfo();
+            auto shape = tti.GetShape();
+            size_t n = elem_size(tti.GetElementType());
+            for (auto d : shape) n *= (d > 0 ? static_cast<size_t>(d) : 1);
+            if (dml_idx < input_count) ks->runtime_input_bytes[dml_idx] = n;
+        }
+
+        ks->num_outputs = node_outputs.size();
+        ks->output_dims.resize(node_outputs.size());
+        ks->output_bytes.resize(node_outputs.size(), 0);
+        for (size_t i = 0; i < node_outputs.size(); ++i) {
+            auto tti = node_outputs[i].TypeInfo().GetTensorTypeAndShapeInfo();
+            auto shape = tti.GetShape();
+            size_t n = elem_size(tti.GetElementType());
+            for (auto d : shape) {
+                int64_t dim = (d > 0 ? d : 1);
+                ks->output_dims[i].push_back(dim);
+                n *= static_cast<size_t>(dim);
+            }
+            ks->output_bytes[i] = n;
+        }
+
+        auto* info = new FullGraphNodeComputeInfo();
+        info->state = std::move(ks);
+        return info;
+    } catch (const std::exception&) {
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
 
 bool FullGraphFusion::TryTranslateNodes(
     const OrtApi&                                            ort_api,
@@ -4640,6 +5203,14 @@ bool FullGraphFusion::TryCompilePartition(
         DiagLog("[TryCompilePartition] GetDmlDevice failed\n");
         return false;
     }
+    // Device-less AOT / compiler process: GetDmlDevice returns S_OK with a NULL device.
+    // There is nothing to pre-flight against; report "pass" (the partition is claimed and
+    // validated at consume-time CompileGraph on the real device). Without this guard the
+    // ComPtr::As<IDMLDevice1> below QueryInterfaces a null IDMLDevice and crashes.
+    if (!dml_device) {
+        DiagLog("[TryCompilePartition] no live DML device (device-less); skip pre-flight\n");
+        return true;
+    }
     ComPtr<IDMLDevice1> dml_device1;
     if (FAILED(dml_device.As(&dml_device1))) {
         DiagLog("[TryCompilePartition] IDMLDevice1 QI failed\n");
@@ -4914,6 +5485,14 @@ bool FullGraphFusion::TryCompilePartition(
     // Output edges for operator nodes.
     for (size_t node_idx = 0; node_idx < compiled_nodes.size(); ++node_idx) {
         for (size_t k = 0; k < compiled_nodes[node_idx].output_names.size(); ++k) {
+            // Skip absent optional outputs: an op may declare an output slot with an
+            // empty name (e.g. LSTM's Y sequence output when return_sequence=false, or
+            // lstmCell which never emits Y). The translator leaves that DML output
+            // tensor null, so there is no DML output at index k to source an edge from;
+            // emitting one makes CompileGraph fail E_INVALIDARG and the whole partition
+            // is (wrongly) rejected. The real Compile path keys off graph_output_map,
+            // which already excludes empty names — mirror that here.
+            if (compiled_nodes[node_idx].output_names[k].empty()) continue;
             size_t pdi = dml_node_offset[node_idx];
             UINT foi;
             const auto& osrc = compiled_nodes[node_idx].translated->output_source;
